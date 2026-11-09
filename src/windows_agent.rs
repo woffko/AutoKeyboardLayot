@@ -1245,11 +1245,17 @@ fn materialize_current_clipboard(
 ) -> Option<Vec<MaterializedClipboardEntry>> {
     *steps = SnapshotSteps::default();
     let getting = Instant::now();
-    let source = unsafe { OleGetClipboard().ok()? };
+    let source = unsafe { OleGetClipboard() };
     steps.get_ms = elapsed_millis(getting);
+    let source = source
+        .map_err(|error| steps.stopped = Some((SnapshotStop::Get, error.code().0)))
+        .ok()?;
     let listing = Instant::now();
-    let enumerator = unsafe { source.EnumFormatEtc(DATADIR_GET.0 as u32).ok()? };
+    let enumerator = unsafe { source.EnumFormatEtc(DATADIR_GET.0 as u32) };
     steps.enum_ms = elapsed_millis(listing);
+    let enumerator = enumerator
+        .map_err(|error| steps.stopped = Some((SnapshotStop::List, error.code().0)))
+        .ok()?;
     let mut entries = Vec::new();
     loop {
         let mut format = FORMATETC::default();
@@ -1262,12 +1268,14 @@ fn materialize_current_clipboard(
             break;
         }
         if result.is_err() || fetched != 1 {
+            steps.stopped = Some((SnapshotStop::Next, result.0));
             return None;
         }
         if !format.ptd.is_null() {
             unsafe {
                 CoTaskMemFree(Some(format.ptd.cast()));
             }
+            steps.stopped = Some((SnapshotStop::Device, 0));
             return None;
         }
         format.tymed = clipboard_tymed_for_format(format.cfFormat);
@@ -1280,12 +1288,15 @@ fn materialize_current_clipboard(
             steps.slowest_ms = took;
             steps.slowest_format = u32::from(format.cfFormat);
         }
-        let medium = read.ok()?;
+        let medium = read
+            .map_err(|error| steps.stopped = Some((SnapshotStop::Read, error.code().0)))
+            .ok()?;
         if medium.tymed != format.tymed || stgmedium_has_custom_releaser(&medium) {
             let mut medium = medium;
             unsafe {
                 ReleaseStgMedium(&mut medium);
             }
+            steps.stopped = Some((SnapshotStop::Medium, 0));
             return None;
         }
         format.tymed = medium.tymed;
@@ -1381,8 +1392,8 @@ struct BrokerRefusal {
 }
 
 /// The steps of one copy of the user's clipboard, for the log and never its content: getting the
-/// clipboard's data object, listing its formats, reading them, how many there were, and the
-/// slowest format with its time.
+/// clipboard's data object, listing its formats, reading them, how many there were, the slowest
+/// format with its time, and the step a copy that failed stopped at with the system's error.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct SnapshotSteps {
     get_ms: u32,
@@ -1391,13 +1402,33 @@ struct SnapshotSteps {
     formats: u32,
     slowest_format: u32,
     slowest_ms: u32,
+    stopped: Option<(SnapshotStop, i32)>,
 }
 
-/// How long a broker's last copy of the user's clipboard and its last installation took.
+/// The step at which a copy of the user's clipboard failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotStop {
+    /// `OleGetClipboard`.
+    Get,
+    /// `EnumFormatEtc`.
+    List,
+    /// The format enumerator's `Next`.
+    Next,
+    /// A format for a target device, which the copy does not keep.
+    Device,
+    /// `GetData` of a format.
+    Read,
+    /// A format's data came in another medium than asked, or with its own releaser.
+    Medium,
+}
+
+/// How long a broker's last copy of the user's clipboard and its last installation took, and all
+/// its attempts together.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct BrokerTimings {
     snapshot_ms: u32,
     install_ms: u32,
+    attempts_ms: u32,
     steps: SnapshotSteps,
 }
 
@@ -1606,6 +1637,7 @@ fn run_clipboard_broker<S: ClipboardSystem>(
     responses: &SyncSender<ClipboardBrokerResponse>,
 ) {
     let mut attempts = 1;
+    let started = Instant::now();
     let (mut snapshot, sequence) = loop {
         let before = system.sequence();
         let copying = Instant::now();
@@ -1613,6 +1645,7 @@ fn run_clipboard_broker<S: ClipboardSystem>(
         let mut timings = BrokerTimings {
             snapshot_ms: elapsed_millis(copying),
             install_ms: 0,
+            attempts_ms: elapsed_millis(started),
             steps: system.snapshot_steps(),
         };
         let reason = match copy {
@@ -1624,6 +1657,7 @@ fn run_clipboard_broker<S: ClipboardSystem>(
                 let installing = Instant::now();
                 let outcome = system.install(text, before, &shared.cancelled);
                 timings.install_ms = elapsed_millis(installing);
+                timings.attempts_ms = elapsed_millis(started);
                 shared.note_timings(timings);
                 match outcome {
                     InstallOutcome::Installed { sequence } => break (snapshot, sequence),
@@ -12039,17 +12073,22 @@ impl InputProcessor {
     /// How long a broker's steps took, as the log shows them.
     fn broker_timings_text(timings: BrokerTimings) -> String {
         let steps = timings.steps;
-        format!(
-            "snapshot_ms={} install_ms={} get_ms={} enum_ms={} read_ms={} formats={} slowest_format={} slowest_ms={}",
+        let mut text = format!(
+            "snapshot_ms={} install_ms={} attempts_ms={} get_ms={} enum_ms={} read_ms={} formats={} slowest_format={} slowest_ms={}",
             timings.snapshot_ms,
             timings.install_ms,
+            timings.attempts_ms,
             steps.get_ms,
             steps.enum_ms,
             steps.read_ms,
             steps.formats,
             clipboard_format_label(steps.slowest_format),
             steps.slowest_ms
-        )
+        );
+        if let Some((step, error)) = steps.stopped {
+            text.push_str(&format!(" stopped={step:?} error={:#010x}", error as u32));
+        }
+        text
     }
 
     /// A broker's refusal as the log shows it: its reason, its attempts and the program that held
@@ -25991,6 +26030,7 @@ mod tests {
                 formats: 4,
                 slowest_format: 13,
                 slowest_ms: 4400,
+                stopped: None,
             };
         }
         assert!(matches!(
@@ -26044,6 +26084,56 @@ mod tests {
             lines[0].contains("result=Untouched reason=Snapshot attempts=3 holder=none"),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn a_broker_says_where_its_copy_stopped_and_how_long_all_its_attempts_took() {
+        let (processor, receiver) = processor_with_diagnostics();
+        let state = fake_clipboard("user text");
+        {
+            let mut state = state.lock().unwrap();
+            state.snapshot_failures = 10;
+            state.snapshot_delay = Duration::from_millis(40);
+            state.steps = SnapshotSteps {
+                get_ms: 3,
+                formats: 2,
+                stopped: Some((SnapshotStop::Read, 0x8004_0064_u32 as i32)),
+                ..SnapshotSteps::default()
+            };
+        }
+        assert!(matches!(
+            begin_fake(&state, &processor.clipboard_brokers, Duration::from_secs(2)),
+            Err(ClipboardBeginFailure::NotInstalled(Some(_)))
+        ));
+        let lines = logged_broker_ends(&processor, &receiver);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("reason=Snapshot attempts=3 "),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains(" stopped=Read error=0x80040064"),
+            "{lines:?}"
+        );
+        // Three copies of 40 ms each, and the waits between them.
+        let attempts_ms: u32 = lines[0]
+            .split(' ')
+            .find_map(|field| field.strip_prefix("attempts_ms="))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!((120..2000).contains(&attempts_ms), "{lines:?}");
+        assert!(!lines[0].contains("user text"));
+    }
+
+    #[test]
+    fn a_copy_that_did_not_stop_says_nothing_of_a_stop() {
+        let timings = BrokerTimings {
+            snapshot_ms: 5,
+            ..BrokerTimings::default()
+        };
+        let text = InputProcessor::broker_timings_text(timings);
+        assert!(!text.contains("stopped="), "{text}");
+        assert!(text.contains("attempts_ms=0"), "{text}");
     }
 
     #[test]
