@@ -1547,7 +1547,9 @@ impl ClipboardBrokers {
         self.lingering.borrow_mut().push((worker, shared));
     }
 
-    /// Joins the brokers that are over and says how each one ended.
+    /// Joins the brokers that are over and says how each one ended. The worker logs whole reports
+    /// (`reap_reports`); tests look at the ends.
+    #[cfg(test)]
     fn reap(&self) -> Vec<BrokerEnd> {
         self.reap_reports()
             .into_iter()
