@@ -1054,8 +1054,11 @@ enum TextEditAttempt {
     /// Input reached the field but the edit did not complete, for this reason.
     Failed(ConversionFailureReason),
     /// The edit did not go ahead and the agent's selection of the word could not be shown gone:
-    /// keys typed now would replace the word.
-    SelectionLeft,
+    /// keys typed now would replace the word. `pasted` when the Ctrl+V, or part of it, was sent:
+    /// the replacement may still land. Without it the text is as it was, only selected.
+    SelectionLeft {
+        pasted: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11291,6 +11294,7 @@ impl InputProcessor {
                     attempt,
                     boundary_sequence,
                     PasteRoute::Backend,
+                    paste_patience(pending.forced),
                 ) else {
                     return;
                 };
@@ -11348,6 +11352,7 @@ impl InputProcessor {
                             attempt,
                             boundary_sequence,
                             PasteRoute::CapabilityProbe,
+                            paste_patience(pending.forced),
                         ) else {
                             return;
                         };
@@ -11764,7 +11769,12 @@ impl InputProcessor {
                     PastePatience::Manual,
                 );
                 if self
-                    .apply_paste_attempt_result(attempt, pause_sequence, PasteRoute::Backend)
+                    .apply_paste_attempt_result(
+                        attempt,
+                        pause_sequence,
+                        PasteRoute::Backend,
+                        PastePatience::Manual,
+                    )
                     .is_none()
                 {
                     return;
@@ -11903,7 +11913,7 @@ impl InputProcessor {
         self.diagnostic("paste", format!("sequence={input_sequence} phase=selection result={selection:?} elapsed_ms={} report={}",
             started.elapsed().as_millis(), format_text_barrier_report(self.privacy_guard.last_barrier_report())));
         if cleanup == Some(SelectionCleanup::Unverified) {
-            return TextEditAttempt::SelectionLeft;
+            return TextEditAttempt::SelectionLeft { pasted: false };
         }
         match selection {
             TextBarrierStatus::Match => {}
@@ -12143,19 +12153,23 @@ impl InputProcessor {
     /// `outcome` when the field shows it gone, and as `SelectionLeft` when it cannot be shown
     /// gone. Once the user acted (new input, a click, another field), what is selected may be
     /// theirs and is left alone; it may still be the agent's selection, so the attempt ends as
-    /// `SelectionLeft` too, which keeps the held keys from being typed over it.
+    /// `SelectionLeft` too, which keeps the held keys from being typed over it. A failed
+    /// `outcome` is one whose Ctrl+V was sent, and the `SelectionLeft` says so.
     fn abandon_selection(
         &self,
         foreground: ForegroundContext,
         input_sequence: u64,
         outcome: TextEditAttempt,
     ) -> TextEditAttempt {
+        let left = TextEditAttempt::SelectionLeft {
+            pasted: matches!(outcome, TextEditAttempt::Failed(_)),
+        };
         if !self.edit_guard_is_current(foreground, input_sequence) {
             self.diagnostic(
                 "paste",
                 format!("sequence={input_sequence} phase=cleanup result=skipped reason=input-or-focus-changed"),
             );
-            return TextEditAttempt::SelectionLeft;
+            return left;
         }
         let cleanup = self.paste_collapse(foreground.process_id);
         self.diagnostic(
@@ -12164,7 +12178,7 @@ impl InputProcessor {
         );
         match cleanup {
             SelectionCleanup::Collapsed => outcome,
-            SelectionCleanup::Unverified => TextEditAttempt::SelectionLeft,
+            SelectionCleanup::Unverified => left,
         }
     }
 
@@ -12179,6 +12193,7 @@ impl InputProcessor {
         attempt: TextEditAttempt,
         sequence: u64,
         route: PasteRoute,
+        patience: PastePatience,
     ) -> Option<EditStrategy> {
         if route == PasteRoute::CapabilityProbe {
             let status = match attempt {
@@ -12187,7 +12202,7 @@ impl InputProcessor {
                 }
                 TextEditAttempt::Cancelled => Some(BACKEND_SELECTION_MISMATCH),
                 TextEditAttempt::Unsupported => Some(BACKEND_SELECTION_UNSUPPORTED),
-                TextEditAttempt::Failed(_) | TextEditAttempt::SelectionLeft => None,
+                TextEditAttempt::Failed(_) | TextEditAttempt::SelectionLeft { .. } => None,
             };
             if let Some(status) = status {
                 self.metrics.backend_status.store(status, Ordering::Release);
@@ -12218,7 +12233,7 @@ impl InputProcessor {
                 self.record_conversion_failure(reason);
                 None
             }
-            TextEditAttempt::SelectionLeft => {
+            TextEditAttempt::SelectionLeft { pasted } => {
                 // The field may still show the word selected: the keys the gate holds would type
                 // over it, so they are kept for recovery instead of being replayed, and come back
                 // only when the user asks for them, or after the word is unselected when an Enter
@@ -12227,7 +12242,13 @@ impl InputProcessor {
                 self.metrics
                     .selection_left_token
                     .store(sequence, Ordering::Release);
-                self.record_conversion_failure(ConversionFailureReason::SelectionLeft);
+                if patience == PastePatience::Manual && !pasted {
+                    // A Pause that never sent its paste left the text as it was, and the user
+                    // sees the word: automatic conversion stays on (the owner's decision, CLIP1).
+                    self.record_manual_edit_failure("selection-left");
+                } else {
+                    self.record_conversion_failure(ConversionFailureReason::SelectionLeft);
+                }
                 None
             }
         }
@@ -12569,10 +12590,10 @@ impl InputProcessor {
         self.metrics.observed_input_sequence.load(Ordering::Acquire) == expected
     }
 
-    /// A Pause conversion or undo failed before any text input was sent. The
-    /// user is watching and can press Pause again; unlike an automatic edit
-    /// failure, this says nothing about text integrity, so automatic
-    /// conversion stays enabled.
+    /// A Pause conversion or undo failed before its text was sent: the layout did not switch, or
+    /// the paste was never sent (the word may still be selected). The user is watching and can
+    /// press Pause again; unlike an automatic edit failure, this says nothing about text
+    /// integrity, so automatic conversion stays enabled.
     fn record_manual_edit_failure(&mut self, reason: &str) {
         self.diagnostic(
             "conversion",
@@ -15960,7 +15981,12 @@ mod tests {
         let (mut processor, receiver) = processor_with_diagnostics();
         assert!(
             processor
-                .apply_paste_attempt_result(TextEditAttempt::Cancelled, 42, PasteRoute::Backend)
+                .apply_paste_attempt_result(
+                    TextEditAttempt::Cancelled,
+                    42,
+                    PasteRoute::Backend,
+                    PastePatience::Automatic
+                )
                 .is_none()
         );
         let lines: Vec<String> = receiver
@@ -15982,7 +16008,12 @@ mod tests {
         let mut processor = InputProcessor::new(Arc::clone(&metrics), 0);
         assert!(
             processor
-                .apply_paste_attempt_result(TextEditAttempt::Cancelled, 7, PasteRoute::Backend)
+                .apply_paste_attempt_result(
+                    TextEditAttempt::Cancelled,
+                    7,
+                    PasteRoute::Backend,
+                    PastePatience::Automatic
+                )
                 .is_none()
         );
         assert!(metrics.auto_enabled.load(Ordering::Acquire));
@@ -15991,7 +16022,8 @@ mod tests {
                 .apply_paste_attempt_result(
                     TextEditAttempt::Failed(ConversionFailureReason::ClipboardEdit),
                     8,
-                    PasteRoute::Backend
+                    PasteRoute::Backend,
+                    PastePatience::Automatic,
                 )
                 .is_none()
         );
@@ -16056,7 +16088,12 @@ mod tests {
         metrics.auto_enabled.store(true, Ordering::Release);
         let mut processor = InputProcessor::new(Arc::clone(&metrics), 0);
         assert_eq!(
-            processor.apply_paste_attempt_result(TextEditAttempt::Applied, 5, PasteRoute::Backend),
+            processor.apply_paste_attempt_result(
+                TextEditAttempt::Applied,
+                5,
+                PasteRoute::Backend,
+                PastePatience::Automatic
+            ),
             Some(EditStrategy::ProtectedPaste)
         );
         // The clipboard is counted by the paste (every_paste_that_could_not_give_the_…).
@@ -16064,7 +16101,8 @@ mod tests {
             processor.apply_paste_attempt_result(
                 TextEditAttempt::AppliedClipboardNotRestored,
                 6,
-                PasteRoute::Backend
+                PasteRoute::Backend,
+                PastePatience::Automatic,
             ),
             Some(EditStrategy::ProtectedPaste)
         );
@@ -16072,7 +16110,8 @@ mod tests {
             processor.apply_paste_attempt_result(
                 TextEditAttempt::Cancelled,
                 7,
-                PasteRoute::Backend
+                PasteRoute::Backend,
+                PastePatience::Automatic,
             ),
             None
         );
@@ -16081,7 +16120,8 @@ mod tests {
             processor.apply_paste_attempt_result(
                 TextEditAttempt::Failed(ConversionFailureReason::ClipboardEdit),
                 8,
-                PasteRoute::Backend
+                PasteRoute::Backend,
+                PastePatience::Automatic,
             ),
             None
         );
@@ -24900,7 +24940,12 @@ mod tests {
         let mut processor = InputProcessor::new(Arc::clone(&metrics), 0);
         assert!(
             processor
-                .apply_paste_attempt_result(TextEditAttempt::SelectionLeft, 42, PasteRoute::Backend)
+                .apply_paste_attempt_result(
+                    TextEditAttempt::SelectionLeft { pasted: false },
+                    42,
+                    PasteRoute::Backend,
+                    PastePatience::Automatic
+                )
                 .is_none()
         );
         assert!(!metrics.auto_enabled.load(Ordering::Acquire));
@@ -24922,7 +24967,12 @@ mod tests {
         // An undo whose paste may leave the word selected keeps its held keys as well.
         assert!(
             processor
-                .apply_paste_attempt_result(TextEditAttempt::SelectionLeft, 44, PasteRoute::Backend)
+                .apply_paste_attempt_result(
+                    TextEditAttempt::SelectionLeft { pasted: false },
+                    44,
+                    PasteRoute::Backend,
+                    PastePatience::Automatic
+                )
                 .is_none()
         );
         processor.execute_undo(44);
@@ -26756,7 +26806,7 @@ mod tests {
                     .store(BACKEND_CAPABILITY_PROBE, Ordering::Release);
                 assert!(
                     processor
-                        .apply_paste_attempt_result(attempt, 5, route)
+                        .apply_paste_attempt_result(attempt, 5, route, PastePatience::Automatic)
                         .is_none()
                 );
                 assert!(
@@ -26775,7 +26825,8 @@ mod tests {
             processor.apply_paste_attempt_result(
                 TextEditAttempt::Applied,
                 6,
-                PasteRoute::CapabilityProbe
+                PasteRoute::CapabilityProbe,
+                PastePatience::Automatic,
             ),
             Some(EditStrategy::ProtectedPaste)
         );
@@ -26794,7 +26845,8 @@ mod tests {
                     .apply_paste_attempt_result(
                         TextEditAttempt::Failed(reason),
                         7,
-                        PasteRoute::Backend
+                        PasteRoute::Backend,
+                        PastePatience::Automatic,
                     )
                     .is_none()
             );
@@ -26863,7 +26915,7 @@ mod tests {
             .store(5, Ordering::Release);
         assert_eq!(
             processor.abandon_selection(foreground, 5, TextEditAttempt::Cancelled),
-            TextEditAttempt::SelectionLeft
+            TextEditAttempt::SelectionLeft { pasted: false }
         );
         assert_eq!(
             processor.privacy_guard.last_barrier_report().cleanup,
@@ -26880,7 +26932,7 @@ mod tests {
             .store(6, Ordering::Release);
         assert_eq!(
             processor.abandon_selection(foreground, 5, TextEditAttempt::Cancelled),
-            TextEditAttempt::SelectionLeft
+            TextEditAttempt::SelectionLeft { pasted: false }
         );
         assert_eq!(processor.privacy_guard.last_barrier_report().cleanup, None);
         let cleanups: Vec<String> = receiver
@@ -26905,7 +26957,12 @@ mod tests {
             .store(50, Ordering::Release);
         assert!(
             processor
-                .apply_paste_attempt_result(TextEditAttempt::SelectionLeft, 42, PasteRoute::Backend)
+                .apply_paste_attempt_result(
+                    TextEditAttempt::SelectionLeft { pasted: false },
+                    42,
+                    PasteRoute::Backend,
+                    PastePatience::Automatic
+                )
                 .is_none()
         );
         assert_eq!(
@@ -28044,7 +28101,15 @@ mod tests {
         foreground: ForegroundContext,
         script: impl FnOnce(&Arc<ObserverMetrics>) -> ScriptedPaste,
     ) -> InputProcessor {
-        let (mut processor, _receiver) = processor_in_field(EDITOR, None);
+        paste_processor_with_log(foreground, script).0
+    }
+
+    /// `paste_processor` with its diagnostics log.
+    fn paste_processor_with_log(
+        foreground: ForegroundContext,
+        script: impl FnOnce(&Arc<ObserverMetrics>) -> ScriptedPaste,
+    ) -> (InputProcessor, Receiver<String>) {
+        let (mut processor, receiver) = processor_in_field(EDITOR, None);
         processor.foreground_override = Some(foreground);
         let metrics = &processor.metrics;
         metrics
@@ -28055,7 +28120,7 @@ mod tests {
             .store(PASTE_SEQUENCE, Ordering::Release);
         let script = script(metrics);
         processor.paste_seam = Some(RefCell::new(Box::new(script)));
-        processor
+        (processor, receiver)
     }
 
     /// A click: the edit's input is no longer current.
@@ -28103,7 +28168,7 @@ mod tests {
         });
         assert_eq!(
             run_paste(&processor, PastePatience::Automatic),
-            TextEditAttempt::SelectionLeft
+            TextEditAttempt::SelectionLeft { pasted: false }
         );
         assert_eq!(state.lock().unwrap().text, "привет");
         assert_eq!(failures(&processor), 1);
@@ -28144,7 +28209,12 @@ mod tests {
             let mut processor = paste_processor(test_foreground(), |_| script);
             let outcome = run_paste(&processor, PastePatience::Automatic);
             assert_eq!(outcome, TextEditAttempt::AppliedClipboardNotRestored);
-            processor.apply_paste_attempt_result(outcome, PASTE_SEQUENCE, PasteRoute::Backend);
+            processor.apply_paste_attempt_result(
+                outcome,
+                PASTE_SEQUENCE,
+                PasteRoute::Backend,
+                PastePatience::Automatic,
+            );
             assert_eq!(failures(&processor), 0, "fails={fails}: not known yet");
             reap(&processor);
             assert_eq!(failures(&processor), counted, "fails={fails}");
@@ -29158,7 +29228,7 @@ mod tests {
             (
                 (TextBarrierStatus::Mismatch, Some(Unverified)),
                 false,
-                TextEditAttempt::SelectionLeft,
+                TextEditAttempt::SelectionLeft { pasted: false },
                 &["select"][..],
             ),
             // The clipboard did not take the replacement: a busy clipboard is a word left alone.
@@ -29182,6 +29252,109 @@ mod tests {
             assert_eq!(state.lock().unwrap().text, "password");
             assert_eq!(state.lock().unwrap().empties, 0);
         }
+    }
+
+    /// CLIP1, the owner's decision: a Pause whose clipboard could not be taken, in a field that
+    /// does not show the selection gone, changed no text. Automatic conversion stays on; the word
+    /// may still be selected, so the held keys stay kept for recovery as before.
+    #[test]
+    fn a_pause_whose_paste_was_never_sent_keeps_automatic_conversion_on() {
+        let (mut script, steps, state) = scripted_paste();
+        script.collapse = SelectionCleanup::Unverified;
+        state.lock().unwrap().open_fails = true;
+        let (mut processor, receiver) = paste_processor_with_log(test_foreground(), |_| script);
+        let attempt = run_paste(&processor, PastePatience::Manual);
+        assert_eq!(attempt, TextEditAttempt::SelectionLeft { pasted: false });
+        assert_eq!(steps.lock().unwrap().steps, ["select", "begin", "collapse"]);
+        assert_eq!(state.lock().unwrap().text, "password");
+        processor
+            .metrics
+            .auto_enabled
+            .store(true, Ordering::Release);
+        assert!(
+            processor
+                .apply_paste_attempt_result(
+                    attempt,
+                    PASTE_SEQUENCE,
+                    PasteRoute::Backend,
+                    PastePatience::Manual
+                )
+                .is_none()
+        );
+        assert!(processor.metrics.auto_enabled.load(Ordering::Acquire));
+        assert!(!processor.metrics.safety_paused.load(Ordering::Acquire));
+        assert_eq!(
+            processor
+                .metrics
+                .conversion_failures
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            processor
+                .metrics
+                .selection_left_token
+                .load(Ordering::Acquire),
+            PASTE_SEQUENCE
+        );
+        processor.end_conversion_gate(PASTE_SEQUENCE);
+        assert_eq!(processor.last_gate_retention_token, PASTE_SEQUENCE);
+        let conversions: Vec<String> = receiver
+            .try_iter()
+            .filter(|record| record.contains("event=conversion"))
+            .collect();
+        assert!(
+            conversions.iter().any(|record| record.contains(
+                "result=failed reason=selection-left manual=true edit=none automatic=kept"
+            )),
+            "{conversions:?}"
+        );
+    }
+
+    /// A Pause whose Ctrl+V was sent may still change the text, and an automatic conversion is not
+    /// watched by the user: a selection left by either still pauses automatic conversion.
+    #[test]
+    fn a_selection_left_after_a_ctrl_v_or_by_an_automatic_conversion_still_pauses() {
+        for (pasted, patience) in [
+            (true, PastePatience::Manual),
+            (false, PastePatience::Automatic),
+            (true, PastePatience::Automatic),
+        ] {
+            let metrics = Arc::new(ObserverMetrics::default());
+            metrics.auto_enabled.store(true, Ordering::Release);
+            let mut processor = InputProcessor::new(Arc::clone(&metrics), 0);
+            assert!(
+                processor
+                    .apply_paste_attempt_result(
+                        TextEditAttempt::SelectionLeft { pasted },
+                        42,
+                        PasteRoute::Backend,
+                        patience
+                    )
+                    .is_none()
+            );
+            assert!(
+                !metrics.auto_enabled.load(Ordering::Acquire),
+                "{pasted} {patience:?}"
+            );
+            assert_eq!(
+                metrics.last_failure_reason.load(Ordering::Acquire),
+                ConversionFailureReason::SelectionLeft as u8
+            );
+        }
+    }
+
+    /// A selection left after the Ctrl+V went out says so: the replacement may still land.
+    #[test]
+    fn a_selection_left_after_the_ctrl_v_says_the_paste_was_sent() {
+        let (mut script, _steps, _state) = scripted_paste();
+        script.commits = VecDeque::from([ReplayAttempt::Failed]);
+        script.collapse = SelectionCleanup::Unverified;
+        let processor = paste_processor(test_foreground(), |_| script);
+        assert_eq!(
+            run_paste(&processor, PastePatience::Manual),
+            TextEditAttempt::SelectionLeft { pasted: true }
+        );
     }
 
     #[test]
@@ -29237,7 +29410,7 @@ mod tests {
         });
         assert_eq!(
             run_paste(&processor, PastePatience::Automatic),
-            TextEditAttempt::SelectionLeft
+            TextEditAttempt::SelectionLeft { pasted: false }
         );
         assert_eq!(steps.lock().unwrap().steps, ["select", "begin"]);
         assert_eq!(state.lock().unwrap().text, "password");
@@ -29252,7 +29425,7 @@ mod tests {
         });
         assert_eq!(
             run_paste(&processor, PastePatience::Automatic),
-            TextEditAttempt::SelectionLeft
+            TextEditAttempt::SelectionLeft { pasted: true }
         );
         assert_eq!(
             steps.lock().unwrap().steps,
@@ -29267,7 +29440,7 @@ mod tests {
         let processor = paste_processor(test_foreground(), |_| script);
         assert_eq!(
             run_paste(&processor, PastePatience::Automatic),
-            TextEditAttempt::SelectionLeft
+            TextEditAttempt::SelectionLeft { pasted: true }
         );
         assert_eq!(
             steps.lock().unwrap().steps,

@@ -389,7 +389,16 @@ fails, the broker tries the copy and the installation again, at most three times
 15 ms apart, within the same wait. A clipboard that was not taken is logged with the
 reason, the attempts and the program holding the clipboard open then
 (`phase=clipboard_prepare result=NotInstalled reason=Open attempts=3 holder=…`); an
-excluded program is never named (`holder=excluded`).
+excluded program is never named (`holder=excluded`). A broker that refused, also after the
+wait was over, logs its own reason when it ends
+(`phase=broker_end result=Untouched reason=Snapshot attempts=3 holder=none`). That
+line and the line of a clipboard that was taken (`result=ready`) also say how long the copy of the user's clipboard took, step by step:
+`snapshot_ms` and `install_ms` for the last attempt, `attempts_ms` for all of them,
+`get_ms`, `enum_ms` and `read_ms` for getting the clipboard's data object, listing its
+formats and reading them, the number of formats, and the slowest one by its number or
+registered name (`slowest_format=cf13`). A copy that failed names the step it stopped
+at and the system's error (`stopped=Read error=0x…`). The clipboard's content is never
+logged.
 
 The replacement's text is rendered only when a program asks for it, so the broker
 knows which process read it. The user's clipboard is put back once the field
@@ -647,7 +656,12 @@ collapse is read back: when the field does not show the selection gone within
 200 ms (a busy or hung field), the keys typed after the Space are kept for
 recovery instead of being replayed over the word, automatic conversion pauses
 (`selection-left`), and the log records `phase=cleanup result=Unverified` and
-`cleanup=` in the selection report. A paste abandoned after the user acted (new
+`cleanup=` in the selection report. A Pause conversion whose Ctrl+V was never
+sent (its clipboard could not be taken, say) changed no text, and the user sees
+the word: automatic conversion stays on, and the log records
+`result=failed reason=selection-left manual=true edit=none automatic=kept`. Once
+its Ctrl+V was sent, a Pause conversion pauses automatic conversion like an
+automatic one, as the replacement may still land. A paste abandoned after the user acted (new
 input, a click, another field) leaves what is selected alone, as it may be the
 user's own selection now, and keeps the held keys the same way. Keys kept like
 this never come back automatically; only an explicit recovery brings them back.
