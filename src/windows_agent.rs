@@ -31491,7 +31491,11 @@ public class AklWindowlessReader : Form {
             locked.duration_since(asked).as_millis(),
             locked.elapsed().as_secs()
         );
-        thread::sleep(Duration::from_secs(2));
+        // For some seconds after an unlock the loaded VM answers UI Automation late, and a Pause
+        // can fail at the field's checks (TextCommit, or the word not seen for an uninspectable
+        // field): not what this test looks for. On the owner's computer the clipboard failed two
+        // minutes after the unlock, and on every paste until the agent restarted.
+        thread::sleep(Duration::from_secs(10));
     }
 
     /// CLIP1. After the session was locked and unlocked, with Windows Terminal owning the
