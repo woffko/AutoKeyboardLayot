@@ -29811,26 +29811,14 @@ public class AklWindowlessReader : Form {
     impl DesktopField {
         const CONFIGURE: u32 = 0x8040;
 
-        /// Starts the field and brings it to the front. Started by this process it may not take
-        /// the foreground by itself, and Start's search window can keep it after a first sign-in:
-        /// the search is dismissed and the field is clicked, as the user would. Only the field
-        /// itself is clicked: a click goes to whatever lies on that point, and a Windows Terminal
-        /// window there opened a new tab on its "+" button.
+        /// Starts the field and brings it to the front (`bring_to_front`).
         fn start() -> Self {
             Self::start_script(DESKTOP_FIELD_SCRIPT, w!("AutoKeyboardLayot busy field"))
         }
 
         /// Starts the field of `source`, whose window has the title `title`.
         fn start_script(source: &str, title: PCWSTR) -> Self {
-            use windows::Win32::Foundation::{POINT, RECT};
-            use windows::Win32::UI::Input::KeyboardAndMouse::{
-                INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-                MOUSEEVENTF_MOVE, MOUSEINPUT,
-            };
-            use windows::Win32::UI::WindowsAndMessaging::{
-                AllowSetForegroundWindow, FindWindowW, GA_ROOT, GetAncestor, GetSystemMetrics,
-                GetWindowRect, SM_CXSCREEN, SM_CYSCREEN, SetForegroundWindow, WindowFromPoint,
-            };
+            use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowW};
             let escape = [
                 keyboard_input(VK_ESCAPE, 0, Default::default()),
                 keyboard_input(VK_ESCAPE, 0, KEYEVENTF_KEYUP),
@@ -29853,6 +29841,7 @@ public class AklWindowlessReader : Form {
                     .spawn()
                     .expect("start the field")
             };
+            // Built before it is in front, so that the field is ended if it never comes there.
             let mut field = Self {
                 child,
                 script,
@@ -29861,61 +29850,21 @@ public class AklWindowlessReader : Form {
             unsafe {
                 let _ = AllowSetForegroundWindow(field.child.id());
             }
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                if let Some(context) = current_foreground_context()
-                    && context.process_id == field.child.id()
-                    && context.focus != 0
-                {
-                    field.context = context;
-                    return field;
-                }
-                if let Ok(window) = unsafe { FindWindowW(None, title) } {
-                    unsafe {
-                        let _ = SetForegroundWindow(window);
-                    }
-                    let mut rect = RECT::default();
-                    if unsafe { GetWindowRect(window, &mut rect) }.is_ok() {
-                        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(2);
-                        let height = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(2);
-                        let centre = POINT {
-                            x: (rect.left + rect.right) / 2,
-                            y: (rect.top + rect.bottom) / 2,
-                        };
-                        let mouse = |flags| INPUT {
-                            r#type: INPUT_MOUSE,
-                            Anonymous: INPUT_0 {
-                                mi: MOUSEINPUT {
-                                    dx: centre.x * 65_535 / (width - 1),
-                                    dy: centre.y * 65_535 / (height - 1),
-                                    dwFlags: flags | MOUSEEVENTF_ABSOLUTE,
-                                    ..Default::default()
-                                },
-                            },
-                        };
-                        let click = [
-                            mouse(MOUSEEVENTF_MOVE),
-                            mouse(MOUSEEVENTF_LEFTDOWN),
-                            mouse(MOUSEEVENTF_LEFTUP),
-                        ];
-                        let under = unsafe { GetAncestor(WindowFromPoint(centre), GA_ROOT) };
-                        if under == window {
-                            assert!(send_input_batch(&click));
-                        } else {
-                            eprintln!(
-                                "field: not clicked, covered by {:?}",
-                                Self::window_class(under.0 as usize)
-                            );
-                        }
-                    }
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "the field did not take the foreground: {:?}",
-                    current_foreground_context()
-                );
-                thread::sleep(Duration::from_millis(100));
-            }
+            field.context = bring_to_front(
+                || unsafe { FindWindowW(None, title) }.ok(),
+                field.child.id(),
+            );
+            field
+        }
+
+        /// Brings the field back to the front, after another window took it.
+        fn come_forward(&self, title: PCWSTR) {
+            use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+            let context = bring_to_front(
+                || unsafe { FindWindowW(None, title) }.ok(),
+                self.context.process_id,
+            );
+            assert_eq!(context.focus, self.context.focus, "the field's focus moved");
         }
 
         fn send(window: usize, message: u32, wparam: usize, lparam: isize) -> usize {
@@ -30031,6 +29980,78 @@ public class AklWindowlessReader : Form {
                 }
             }
             text
+        }
+    }
+
+    /// Brings the window `find` gives, of `process`, to the front with the keyboard focus, as the
+    /// user would, and returns the foreground then. Started by this process a window may not take
+    /// the foreground by itself, and Start's search window can keep it after a first sign-in: the
+    /// window is asked to come forward and clicked at its centre. Only the window itself is
+    /// clicked: a click goes to whatever lies on that point, and a Windows Terminal window there
+    /// opened a new tab on its "+" button.
+    fn bring_to_front(find: impl Fn() -> Option<HWND>, process: u32) -> ForegroundContext {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+            MOUSEEVENTF_MOVE, MOUSEINPUT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GA_ROOT, GetAncestor, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
+            SetForegroundWindow, WindowFromPoint,
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(context) = current_foreground_context()
+                && context.process_id == process
+                && context.focus != 0
+            {
+                return context;
+            }
+            if let Some(window) = find() {
+                unsafe {
+                    let _ = SetForegroundWindow(window);
+                }
+                let mut rect = RECT::default();
+                if unsafe { GetWindowRect(window, &mut rect) }.is_ok() {
+                    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(2);
+                    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(2);
+                    let centre = POINT {
+                        x: (rect.left + rect.right) / 2,
+                        y: (rect.top + rect.bottom) / 2,
+                    };
+                    let mouse = |flags| INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                dx: centre.x * 65_535 / (width - 1),
+                                dy: centre.y * 65_535 / (height - 1),
+                                dwFlags: flags | MOUSEEVENTF_ABSOLUTE,
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    let click = [
+                        mouse(MOUSEEVENTF_MOVE),
+                        mouse(MOUSEEVENTF_LEFTDOWN),
+                        mouse(MOUSEEVENTF_LEFTUP),
+                    ];
+                    let under = unsafe { GetAncestor(WindowFromPoint(centre), GA_ROOT) };
+                    if under == window {
+                        assert!(send_input_batch(&click));
+                    } else {
+                        eprintln!(
+                            "window: not clicked, covered by {:?}",
+                            DesktopField::window_class(under.0 as usize)
+                        );
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the window did not take the foreground: {:?}",
+                current_foreground_context()
+            );
+            thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -30477,7 +30498,8 @@ public class AklWindowlessReader : Form {
         };
         drop(std::panic::take_hook());
         thread::sleep(Duration::from_secs(2));
-        let outcomes = scenario(&typing);
+        // A scenario that stops half way still shows the agent's record, and stops the agent.
+        let outcomes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scenario(&typing)));
         eprintln!("{}", typing.field.describe());
         // All of it: a word that was not converted is explained by what is around its gate.
         let log = fs::read_to_string(directory.join("diagnostics.log")).unwrap_or_default();
@@ -30493,6 +30515,7 @@ public class AklWindowlessReader : Form {
             "kindel",
             "people",
             "köök",
+            TERMINAL_SAMPLE,
         ] {
             assert!(!log.contains(word), "the log holds a typed word");
         }
@@ -30507,6 +30530,7 @@ public class AklWindowlessReader : Form {
         let stopped = agent.join();
         drop(typing);
         let _ = fs::remove_dir_all(&profile);
+        let outcomes = outcomes.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         assert!(
             matches!(stopped, Ok(Ok(()))),
             "the agent did not stop cleanly"
@@ -30931,6 +30955,228 @@ public class AklWindowlessReader : Form {
     #[ignore = "types into a window on the desktop: run it alone in an interactive session on the test VM"]
     fn the_agent_on_the_desktop_keeps_the_layout_of_words_two_layouts_type_alike_by_replay() {
         desktop_words_two_layouts_type_alike("physical-replay");
+    }
+
+    /// What the test's Windows Terminal prints and copies: the agent's log must not hold it.
+    const TERMINAL_SAMPLE: &str = "clipsample-terminal-line";
+
+    /// A Windows Terminal window of the test's own, closed however the test ends: a Terminal
+    /// window left on the desktop takes later tests' clicks.
+    struct TerminalWindow {
+        window: HWND,
+        process: u32,
+    }
+
+    impl TerminalWindow {
+        const CLASS: PCWSTR = w!("CASCADIA_HOSTING_WINDOW_CLASS");
+
+        /// Opens a new Terminal window that prints `TERMINAL_SAMPLE`.
+        fn open() -> Self {
+            use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+            assert!(
+                unsafe { FindWindowW(Self::CLASS, None) }.is_err(),
+                "a Windows Terminal window is already open"
+            );
+            std::process::Command::new("wt.exe")
+                .args(["-w", "new", "new-tab", "cmd.exe", "/k", "echo"])
+                .arg(TERMINAL_SAMPLE)
+                .spawn()
+                .expect("start Windows Terminal")
+                .wait()
+                .expect("start Windows Terminal");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let window = loop {
+                if let Ok(window) = unsafe { FindWindowW(Self::CLASS, None) } {
+                    break window;
+                }
+                assert!(Instant::now() < deadline, "Windows Terminal did not open");
+                thread::sleep(Duration::from_millis(100));
+            };
+            let mut process = 0;
+            unsafe {
+                GetWindowThreadProcessId(window, Some(&mut process));
+            }
+            // The shell prints the line.
+            thread::sleep(Duration::from_secs(3));
+            Self { window, process }
+        }
+
+        /// Selects the whole buffer and copies it, as the user would: Ctrl+Shift+A, Ctrl+Shift+C.
+        /// Panics unless the Terminal owns the clipboard then.
+        fn copy_all(&self) {
+            bring_to_front(|| Some(self.window), self.process);
+            thread::sleep(Duration::from_millis(500));
+            let before = unsafe { GetClipboardSequenceNumber() };
+            for letter in [VIRTUAL_KEY(0x41), VIRTUAL_KEY(0x43)] {
+                let keys = [VK_CONTROL, VK_SHIFT, letter];
+                let mut chord: Vec<INPUT> = keys
+                    .iter()
+                    .map(|&key| keyboard_input(key, 0, Default::default()))
+                    .collect();
+                chord.extend(
+                    keys.iter()
+                        .rev()
+                        .map(|&key| keyboard_input(key, 0, KEYEVENTF_KEYUP)),
+                );
+                assert!(send_input_batch(&chord));
+                thread::sleep(Duration::from_millis(500));
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while unsafe { GetClipboardSequenceNumber() } == before && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            let escape = [
+                keyboard_input(VK_ESCAPE, 0, Default::default()),
+                keyboard_input(VK_ESCAPE, 0, KEYEVENTF_KEYUP),
+            ];
+            assert!(send_input_batch(&escape));
+            let mut owner = 0;
+            if let Ok(window) = unsafe { GetClipboardOwner() } {
+                unsafe {
+                    GetWindowThreadProcessId(window, Some(&mut owner));
+                }
+            }
+            let name = process_image_name(owner).unwrap_or_default();
+            let name = name.rsplit('\\').next().unwrap_or_default().to_owned();
+            eprintln!(
+                "terminal: copied={} owner={name}",
+                unsafe { GetClipboardSequenceNumber() } != before
+            );
+            assert!(
+                owner == self.process,
+                "the Terminal does not own the clipboard, this run tested nothing: {name}"
+            );
+        }
+    }
+
+    impl Drop for TerminalWindow {
+        fn drop(&mut self) {
+            use windows::Win32::UI::WindowsAndMessaging::{IsWindow, WM_CLOSE};
+            unsafe {
+                let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while unsafe { IsWindow(Some(self.window)) }.as_bool() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(100));
+            }
+            if unsafe { IsWindow(Some(self.window)) }.as_bool() {
+                eprintln!("terminal: the window is still open");
+            }
+        }
+    }
+
+    /// Whether this process's session is locked, as the session manager tells it. The input
+    /// desktop is no measure: a lock can leave the lock screen (LockApp) on the default desktop.
+    fn session_is_locked() -> bool {
+        use windows::Win32::System::RemoteDesktop::{
+            WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory,
+            WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
+        };
+        let mut buffer = PWSTR::null();
+        let mut bytes = 0u32;
+        let queried = unsafe {
+            WTSQuerySessionInformationW(
+                Some(WTS_CURRENT_SERVER_HANDLE),
+                WTS_CURRENT_SESSION,
+                WTSSessionInfoEx,
+                &mut buffer,
+                &mut bytes,
+            )
+        };
+        assert!(
+            queried.is_ok() && !buffer.is_null(),
+            "the session's state: {queried:?}"
+        );
+        let info = unsafe { &*(buffer.0 as *const WTSINFOEXW) };
+        let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags };
+        let locked = info.Level == 1 && flags as u32 == WTS_SESSIONSTATE_LOCK;
+        unsafe {
+            WTSFreeMemory(buffer.0.cast());
+        }
+        locked
+    }
+
+    /// Locks the session and waits until it is unlocked from outside. While the session is
+    /// locked, the file `clip1-locked.txt` in the working directory names the cycle: the driver
+    /// outside the VM unlocks the session when it sees the file.
+    fn lock_until_unlocked(cycle: usize) {
+        let marker = Path::new("clip1-locked.txt");
+        let _ = fs::remove_file(marker);
+        let asked = Instant::now();
+        std::process::Command::new("rundll32.exe")
+            .arg("user32.dll,LockWorkStation")
+            .status()
+            .expect("lock the session");
+        while !session_is_locked() {
+            assert!(
+                asked.elapsed() < Duration::from_secs(30),
+                "the session did not lock"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        let locked = Instant::now();
+        fs::write(marker, cycle.to_string()).expect("lock marker");
+        let deadline = Instant::now() + Duration::from_secs(200);
+        while session_is_locked() || !input_desktop_is_default() {
+            assert!(Instant::now() < deadline, "the session was not unlocked");
+            thread::sleep(Duration::from_millis(200));
+        }
+        let _ = fs::remove_file(marker);
+        eprintln!(
+            "lock: cycle={cycle} took_ms={} locked_s={}",
+            locked.duration_since(asked).as_millis(),
+            locked.elapsed().as_secs()
+        );
+        thread::sleep(Duration::from_secs(2));
+    }
+
+    /// CLIP1. After the session was locked and unlocked, with Windows Terminal owning the
+    /// clipboard, Pause still converts a word in a field the agent pastes into. On the owner's
+    /// computer the clipboard helper then timed out on every paste until the agent restarted.
+    /// After one conversion, each cycle copies in the Terminal, locks the session, waits for the
+    /// driver to unlock it, converts twice, copies in the Terminal again and converts once more. `clip1-cycles.txt` in the working directory sets the number
+    /// of cycles, three without it.
+    #[test]
+    #[ignore = "locks the session: run it alone in an interactive session on the test VM, with a \
+                driver that unlocks it"]
+    fn the_agent_on_the_desktop_converts_by_pause_after_an_unlock_with_terminal_on_the_clipboard() {
+        let cycles = fs::read_to_string("clip1-cycles.txt")
+            .ok()
+            .and_then(|text| text.trim().parse::<usize>().ok())
+            .unwrap_or(3);
+        on_the_desktop_with_conversion_on_enter("protected-paste", |typing| {
+            let title = w!("AutoKeyboardLayot busy field");
+            let terminal = TerminalWindow::open();
+            let mut outcomes: Vec<(String, String, String)> = Vec::new();
+            let mut pause = |case: String| {
+                typing.field.come_forward(title);
+                typing.field.set_text("");
+                typing.to_english();
+                typing.type_keys(&KEYS_G_H_B_D_T_N);
+                let typed = typing.text("");
+                typing.type_keys(&[VK_PAUSE]);
+                let text = typing.text(&typed);
+                eprintln!("{case}: converted={}", text == "привет");
+                outcomes.push((case, text, "привет".to_owned()));
+            };
+            pause("before the locks".to_owned());
+            for cycle in 0..cycles {
+                terminal.copy_all();
+                lock_until_unlocked(cycle);
+                // The first paste after the unlock finds the Terminal's copy, the next one the
+                // agent's restored copy of it, the last one a new copy in the Terminal.
+                pause(format!(
+                    "cycle {cycle} after the unlock, the Terminal's copy"
+                ));
+                pause(format!("cycle {cycle} after the unlock, the agent's copy"));
+                terminal.copy_all();
+                pause(format!(
+                    "cycle {cycle} after the unlock, a new Terminal copy"
+                ));
+            }
+            drop(terminal);
+            outcomes
+        });
     }
 
     // Tray acceptance on the desktop of the test VM: the real notification area and Explorer.
