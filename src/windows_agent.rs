@@ -25450,6 +25450,8 @@ mod tests {
         empties: u32,
         restores: u32,
         snapshot_delay: Duration,
+        /// How long each installation takes, whatever comes of it.
+        install_delay: Duration,
         restore_delay: Duration,
         /// Another program puts this on the clipboard while the copy is taken.
         writer_during_snapshot: Option<String>,
@@ -25506,6 +25508,8 @@ mod tests {
         }
 
         fn install(&mut self, text: &str, expected: u32, cancelled: &AtomicBool) -> InstallOutcome {
+            let delay = self.0.lock().unwrap().install_delay;
+            thread::sleep(delay);
             let mut state = self.0.lock().unwrap();
             if state.open_fails || state.open_failures > 0 {
                 state.open_failures = state.open_failures.saturating_sub(1);
@@ -26173,6 +26177,71 @@ mod tests {
             .unwrap_or_else(|| panic!("{lines:?}"));
         assert!((120..2000).contains(&attempts_ms), "{lines:?}");
         assert!(!lines[0].contains("user text"));
+    }
+
+    /// The broker's refusals that a worker may not have waited for, each in its broker's end:
+    /// one that emptied the clipboard and put it back, and one that could not start.
+    #[test]
+    fn a_broker_that_emptied_the_clipboard_or_could_not_start_says_so_when_it_ends() {
+        let (processor, receiver) = processor_with_diagnostics();
+        let state = fake_clipboard("user text");
+        state.lock().unwrap().install_fails_after_empty = true;
+        assert!(matches!(
+            begin_fake(&state, &processor.clipboard_brokers, Duration::from_secs(2)),
+            Err(ClipboardBeginFailure::NotInstalled(Some(_)))
+        ));
+        assert!(
+            ProtectedClipboard::begin_with(
+                "привет",
+                Duration::from_secs(2),
+                &processor.clipboard_brokers,
+                (FAKE_TARGET, Duration::from_secs(2)),
+                || None::<FakeClipboard>,
+                Box::new(|| (1, 99)),
+            )
+            .is_err()
+        );
+        let lines = logged_broker_ends(&processor, &receiver);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("reason=Emptied attempts=1 holder=none")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("result=Untouched reason=Setup attempts=1 holder=none")),
+            "{lines:?}"
+        );
+    }
+
+    /// All the attempts' time takes in the last installation too.
+    #[test]
+    fn all_the_attempts_count_their_installations() {
+        let (processor, receiver) = processor_with_diagnostics();
+        let state = fake_clipboard("user text");
+        {
+            let mut state = state.lock().unwrap();
+            state.open_fails = true;
+            state.install_delay = Duration::from_millis(100);
+        }
+        assert!(matches!(
+            begin_fake(&state, &processor.clipboard_brokers, Duration::from_secs(2)),
+            Err(ClipboardBeginFailure::NotInstalled(Some(_)))
+        ));
+        let lines = logged_broker_ends(&processor, &receiver);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("reason=Open attempts=3 "), "{lines:?}");
+        // Three installations of 100 ms and the waits between them; without the last one it
+        // would be about 230.
+        let attempts_ms: u32 = lines[0]
+            .split(' ')
+            .find_map(|field| field.strip_prefix("attempts_ms="))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!((300..3000).contains(&attempts_ms), "{lines:?}");
     }
 
     #[test]
@@ -29252,6 +29321,38 @@ mod tests {
             assert_eq!(state.lock().unwrap().text, "password");
             assert_eq!(state.lock().unwrap().empties, 0);
         }
+    }
+
+    /// A clipboard that was taken is logged with how long its copy took.
+    #[test]
+    fn a_clipboard_that_was_taken_is_logged_with_its_timings() {
+        let (script, _steps, state) = scripted_paste();
+        {
+            let mut state = state.lock().unwrap();
+            state.snapshot_delay = Duration::from_millis(20);
+            state.steps = SnapshotSteps {
+                get_ms: 3,
+                enum_ms: 1,
+                formats: 4,
+                ..SnapshotSteps::default()
+            };
+        }
+        let (processor, receiver) = paste_processor_with_log(test_foreground(), |_| script);
+        assert_eq!(
+            run_paste(&processor, PastePatience::Automatic),
+            TextEditAttempt::Applied
+        );
+        let ready: Vec<String> = receiver
+            .try_iter()
+            .filter(|record| record.contains("phase=clipboard_prepare result=ready"))
+            .collect();
+        assert_eq!(ready.len(), 1, "{ready:?}");
+        assert!(
+            ready[0].contains(" get_ms=3 enum_ms=1 read_ms=0 formats=4 "),
+            "{ready:?}"
+        );
+        assert!(ready[0].contains(" snapshot_ms="), "{ready:?}");
+        assert!(!ready[0].contains("password"), "{ready:?}");
     }
 
     /// CLIP1, the owner's decision: a Pause whose clipboard could not be taken, in a field that
