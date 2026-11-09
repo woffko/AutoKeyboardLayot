@@ -60,8 +60,9 @@ use windows::{
                 TYMED_GDI, TYMED_HGLOBAL, TYMED_MFPICT,
             },
             DataExchange::{
-                CloseClipboard, EmptyClipboard, GetClipboardOwner, GetClipboardSequenceNumber,
-                GetOpenClipboardWindow, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+                CloseClipboard, EmptyClipboard, GetClipboardFormatNameW, GetClipboardOwner,
+                GetClipboardSequenceNumber, GetOpenClipboardWindow, OpenClipboard,
+                RegisterClipboardFormatW, SetClipboardData,
             },
             LibraryLoader::GetModuleHandleW,
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
@@ -1207,15 +1208,56 @@ impl MaterializedClipboardEntry {
     }
 }
 
-fn materialize_current_clipboard() -> Option<Vec<MaterializedClipboardEntry>> {
+/// A clipboard format as the log names it: the number of a standard format, the name of a
+/// registered one (`HTML Format`), never the data.
+fn clipboard_format_label(format: u32) -> String {
+    let mut name = [0u16; 64];
+    let length = if format >= 0xC000 {
+        unsafe { GetClipboardFormatNameW(format, &mut name) }.max(0) as usize
+    } else {
+        0
+    };
+    if length == 0 {
+        return format!("cf{format}");
+    }
+    String::from_utf16_lossy(&name[..length.min(name.len())])
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect()
+}
+
+/// Milliseconds since `start`, for the log.
+fn elapsed_millis(start: Instant) -> u32 {
+    u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX)
+}
+
+/// Copies every format of the current clipboard, and notes in `steps` how long each step took:
+/// a step that fails or takes long shows where a copy got stuck.
+fn materialize_current_clipboard(
+    steps: &mut SnapshotSteps,
+) -> Option<Vec<MaterializedClipboardEntry>> {
+    *steps = SnapshotSteps::default();
+    let getting = Instant::now();
     let source = unsafe { OleGetClipboard().ok()? };
+    steps.get_ms = elapsed_millis(getting);
+    let listing = Instant::now();
     let enumerator = unsafe { source.EnumFormatEtc(DATADIR_GET.0 as u32).ok()? };
+    steps.enum_ms = elapsed_millis(listing);
     let mut entries = Vec::new();
     loop {
         let mut format = FORMATETC::default();
         let mut fetched = 0u32;
+        let listing = Instant::now();
         let result =
             unsafe { enumerator.Next(core::slice::from_mut(&mut format), Some(&mut fetched)) };
+        steps.enum_ms = steps.enum_ms.saturating_add(elapsed_millis(listing));
         if result == HRESULT(1) {
             break;
         }
@@ -1229,7 +1271,16 @@ fn materialize_current_clipboard() -> Option<Vec<MaterializedClipboardEntry>> {
             return None;
         }
         format.tymed = clipboard_tymed_for_format(format.cfFormat);
-        let medium = unsafe { source.GetData(&format).ok()? };
+        let reading = Instant::now();
+        steps.formats += 1;
+        let read = unsafe { source.GetData(&format) };
+        let took = elapsed_millis(reading);
+        steps.read_ms = steps.read_ms.saturating_add(took);
+        if took >= steps.slowest_ms {
+            steps.slowest_ms = took;
+            steps.slowest_format = u32::from(format.cfFormat);
+        }
+        let medium = read.ok()?;
         if medium.tymed != format.tymed || stgmedium_has_custom_releaser(&medium) {
             let mut medium = medium;
             unsafe {
@@ -1329,6 +1380,36 @@ struct BrokerRefusal {
     holder: u32,
 }
 
+/// The steps of one copy of the user's clipboard, for the log and never its content: getting the
+/// clipboard's data object, listing its formats, reading them, how many there were, and the
+/// slowest format with its time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SnapshotSteps {
+    get_ms: u32,
+    enum_ms: u32,
+    read_ms: u32,
+    formats: u32,
+    slowest_format: u32,
+    slowest_ms: u32,
+}
+
+/// How long a broker's last copy of the user's clipboard and its last installation took.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BrokerTimings {
+    snapshot_ms: u32,
+    install_ms: u32,
+    steps: SnapshotSteps,
+}
+
+/// A broker that is over, as the worker logs it: how it ended, its own refusal (also one the
+/// worker no longer waited for), and how long its steps took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BrokerReport {
+    end: BrokerEnd,
+    refusal: Option<BrokerRefusal>,
+    timings: BrokerTimings,
+}
+
 /// How a clipboard broker ended; logged for a broker the worker stopped waiting for.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1369,6 +1450,9 @@ struct BrokerShared {
     cancelled: AtomicBool,
     /// How the broker ended (`BrokerEnd`).
     end: AtomicU8,
+    /// The broker's own refusal: a worker that stopped waiting no longer receives it.
+    refusal: Mutex<Option<BrokerRefusal>>,
+    timings: Mutex<BrokerTimings>,
 }
 
 impl BrokerShared {
@@ -1378,6 +1462,34 @@ impl BrokerShared {
 
     fn end(&self) -> BrokerEnd {
         BrokerEnd::from_code(self.end.load(Ordering::Acquire))
+    }
+
+    fn refuse(&self, refusal: BrokerRefusal) {
+        *self
+            .refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refusal);
+    }
+
+    fn refusal(&self) -> Option<BrokerRefusal> {
+        *self
+            .refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn note_timings(&self, timings: BrokerTimings) {
+        *self
+            .timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timings;
+    }
+
+    fn timings(&self) -> BrokerTimings {
+        *self
+            .timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -1403,6 +1515,14 @@ impl ClipboardBrokers {
 
     /// Joins the brokers that are over and says how each one ended.
     fn reap(&self) -> Vec<BrokerEnd> {
+        self.reap_reports()
+            .into_iter()
+            .map(|report| report.end)
+            .collect()
+    }
+
+    /// Joins the brokers that are over and reports each one.
+    fn reap_reports(&self) -> Vec<BrokerReport> {
         let mut lingering = self.lingering.borrow_mut();
         let mut ended = Vec::new();
         let mut index = 0;
@@ -1410,7 +1530,11 @@ impl ClipboardBrokers {
             if lingering[index].0.is_finished() {
                 let (worker, shared) = lingering.swap_remove(index);
                 let _ = worker.join();
-                ended.push(shared.end());
+                ended.push(BrokerReport {
+                    end: shared.end(),
+                    refusal: shared.refusal(),
+                    timings: shared.timings(),
+                });
             } else {
                 index += 1;
             }
@@ -1464,6 +1588,10 @@ trait ClipboardSystem {
     fn read_by(&self, process: u32, submitted_at: Instant) -> bool;
     /// The process holding the clipboard open with a window, 0 when none does.
     fn holder(&self) -> u32;
+    /// The steps of the last copy (`snapshot`).
+    fn snapshot_steps(&self) -> SnapshotSteps {
+        SnapshotSteps::default()
+    }
 }
 
 /// The broker's work: copy the user's clipboard, put the replacement there, report it, and on
@@ -1480,26 +1608,44 @@ fn run_clipboard_broker<S: ClipboardSystem>(
     let mut attempts = 1;
     let (mut snapshot, sequence) = loop {
         let before = system.sequence();
-        let reason = match system.snapshot() {
-            None => BrokerFailure::Snapshot,
-            Some(mut snapshot) => match system.install(text, before, &shared.cancelled) {
-                InstallOutcome::Installed { sequence } => break (snapshot, sequence),
-                InstallOutcome::Untouched(reason) => reason,
-                InstallOutcome::Emptied { sequence } => {
-                    let end = if system.restore(Some(sequence), &mut snapshot) {
-                        BrokerEnd::Restored
-                    } else {
-                        BrokerEnd::NotRestored
-                    };
-                    shared.finish(end);
-                    let _ = responses.send(ClipboardBrokerResponse::Failed(BrokerRefusal {
-                        reason: BrokerFailure::Emptied,
-                        attempts,
-                        holder: 0,
-                    }));
-                    return;
+        let copying = Instant::now();
+        let copy = system.snapshot();
+        let mut timings = BrokerTimings {
+            snapshot_ms: elapsed_millis(copying),
+            install_ms: 0,
+            steps: system.snapshot_steps(),
+        };
+        let reason = match copy {
+            None => {
+                shared.note_timings(timings);
+                BrokerFailure::Snapshot
+            }
+            Some(mut snapshot) => {
+                let installing = Instant::now();
+                let outcome = system.install(text, before, &shared.cancelled);
+                timings.install_ms = elapsed_millis(installing);
+                shared.note_timings(timings);
+                match outcome {
+                    InstallOutcome::Installed { sequence } => break (snapshot, sequence),
+                    InstallOutcome::Untouched(reason) => reason,
+                    InstallOutcome::Emptied { sequence } => {
+                        let end = if system.restore(Some(sequence), &mut snapshot) {
+                            BrokerEnd::Restored
+                        } else {
+                            BrokerEnd::NotRestored
+                        };
+                        shared.finish(end);
+                        let refusal = BrokerRefusal {
+                            reason: BrokerFailure::Emptied,
+                            attempts,
+                            holder: 0,
+                        };
+                        shared.refuse(refusal);
+                        let _ = responses.send(ClipboardBrokerResponse::Failed(refusal));
+                        return;
+                    }
                 }
-            },
+            }
         };
         // Clipboard listeners open the clipboard after every change, for some milliseconds each.
         if reason.is_transient()
@@ -1511,11 +1657,13 @@ fn run_clipboard_broker<S: ClipboardSystem>(
             continue;
         }
         shared.finish(BrokerEnd::Untouched);
-        let _ = responses.send(ClipboardBrokerResponse::Failed(BrokerRefusal {
+        let refusal = BrokerRefusal {
             reason,
             attempts,
             holder: system.holder(),
-        }));
+        };
+        shared.refuse(refusal);
+        let _ = responses.send(ClipboardBrokerResponse::Failed(refusal));
         return;
     };
     // A worker that stopped waiting has already sent its command; it is read below.
@@ -1630,11 +1778,13 @@ where
     thread::spawn(move || {
         let Some(mut system) = make() else {
             shared.finish(BrokerEnd::Untouched);
-            let _ = responses.send(ClipboardBrokerResponse::Failed(BrokerRefusal {
+            let refusal = BrokerRefusal {
                 reason: BrokerFailure::Setup,
                 attempts: 1,
                 holder: 0,
-            }));
+            };
+            shared.refuse(refusal);
+            let _ = responses.send(ClipboardBrokerResponse::Failed(refusal));
             return;
         };
         run_clipboard_broker(&mut system, &text, &shared, &commands, &responses);
@@ -1754,6 +1904,11 @@ impl<'a> ProtectedClipboard<'a> {
 
     fn is_current(&self) -> bool {
         self.active && (self.probe)() == (self.temporary_sequence, self.owner)
+    }
+
+    /// How long the broker's copy of the user's clipboard and its installation took.
+    fn timings(&self) -> BrokerTimings {
+        self.shared.timings()
     }
 
     /// The Ctrl+V is about to be sent: from now on the replacement stays until the paste was
@@ -2003,6 +2158,7 @@ impl Drop for ClipboardBrokerWindow {
 /// window owns the clipboard while the replacement is on it.
 struct SystemClipboard {
     owner: ClipboardBrokerWindow,
+    steps: SnapshotSteps,
 }
 
 impl SystemClipboard {
@@ -2016,7 +2172,10 @@ impl SystemClipboard {
             }
             return None;
         };
-        Some(Self { owner })
+        Some(Self {
+            owner,
+            steps: SnapshotSteps::default(),
+        })
     }
 }
 
@@ -2044,7 +2203,7 @@ impl ClipboardSystem for SystemClipboard {
     }
 
     fn snapshot(&mut self) -> Option<Self::Snapshot> {
-        materialize_current_clipboard()
+        materialize_current_clipboard(&mut self.steps)
     }
 
     fn install(&mut self, text: &str, expected: u32, cancelled: &AtomicBool) -> InstallOutcome {
@@ -2085,6 +2244,10 @@ impl ClipboardSystem for SystemClipboard {
             }
         }
         process
+    }
+
+    fn snapshot_steps(&self) -> SnapshotSteps {
+        self.steps
     }
 }
 
@@ -8495,9 +8658,21 @@ impl InputProcessor {
     /// it did not put back (a deferred paste whose target never read the replacement, a restore or
     /// an installation that took too long and failed).
     fn log_finished_clipboard_brokers(&self) {
-        for end in self.clipboard_brokers.reap() {
-            self.diagnostic("paste", format!("phase=broker_end result={end:?}"));
-            if matches!(end, BrokerEnd::NotRestored | BrokerEnd::Unread) {
+        for report in self.clipboard_brokers.reap_reports() {
+            // The broker's own refusal, which a worker that stopped waiting did not receive.
+            let refusal = report
+                .refusal
+                .map(|refusal| format!(" {}", self.broker_refusal_text(refusal)))
+                .unwrap_or_default();
+            self.diagnostic(
+                "paste",
+                format!(
+                    "phase=broker_end result={:?}{refusal} {}",
+                    report.end,
+                    Self::broker_timings_text(report.timings)
+                ),
+            );
+            if matches!(report.end, BrokerEnd::NotRestored | BrokerEnd::Unread) {
                 self.count_clipboard_not_restored();
             }
         }
@@ -11728,7 +11903,7 @@ impl InputProcessor {
                 }
             };
         let clipboard_current = clipboard.is_current();
-        self.diagnostic("paste", format!("sequence={input_sequence} phase=clipboard_prepare result=ready current={clipboard_current} elapsed_ms={}", started.elapsed().as_millis()));
+        self.diagnostic("paste", format!("sequence={input_sequence} phase=clipboard_prepare result=ready current={clipboard_current} elapsed_ms={} {}", started.elapsed().as_millis(), Self::broker_timings_text(clipboard.timings())));
         let submit_fits = budget.allows_submit(Instant::now());
         if !clipboard_current
             || !submit_fits
@@ -11861,16 +12036,25 @@ impl InputProcessor {
         )
     }
 
-    /// A failed installation as the log shows it: the broker's reason, its attempts and the
-    /// program that held the clipboard open then. An excluded program is not named.
-    fn clipboard_failure_text(&self, failure: ClipboardBeginFailure) -> String {
-        let refusal = match failure {
-            ClipboardBeginFailure::Busy => return "Busy".to_owned(),
-            ClipboardBeginFailure::NotInstalled(None) => {
-                return "NotInstalled reason=timeout".to_owned();
-            }
-            ClipboardBeginFailure::NotInstalled(Some(refusal)) => refusal,
-        };
+    /// How long a broker's steps took, as the log shows them.
+    fn broker_timings_text(timings: BrokerTimings) -> String {
+        let steps = timings.steps;
+        format!(
+            "snapshot_ms={} install_ms={} get_ms={} enum_ms={} read_ms={} formats={} slowest_format={} slowest_ms={}",
+            timings.snapshot_ms,
+            timings.install_ms,
+            steps.get_ms,
+            steps.enum_ms,
+            steps.read_ms,
+            steps.formats,
+            clipboard_format_label(steps.slowest_format),
+            steps.slowest_ms
+        )
+    }
+
+    /// A broker's refusal as the log shows it: its reason, its attempts and the program that held
+    /// the clipboard open then. An excluded program is not named.
+    fn broker_refusal_text(&self, refusal: BrokerRefusal) -> String {
         let holder = match refusal.holder {
             0 => "none".to_owned(),
             process => match self.process_facts(process).0 {
@@ -11884,9 +12068,22 @@ impl InputProcessor {
             },
         };
         format!(
-            "NotInstalled reason={:?} attempts={} holder={holder}",
+            "reason={:?} attempts={} holder={holder}",
             refusal.reason, refusal.attempts
         )
+    }
+
+    /// A failed installation as the log shows it: the broker's reason, its attempts and the
+    /// program that held the clipboard open then. An excluded program is not named.
+    fn clipboard_failure_text(&self, failure: ClipboardBeginFailure) -> String {
+        let refusal = match failure {
+            ClipboardBeginFailure::Busy => return "Busy".to_owned(),
+            ClipboardBeginFailure::NotInstalled(None) => {
+                return "NotInstalled reason=timeout".to_owned();
+            }
+            ClipboardBeginFailure::NotInstalled(Some(refusal)) => refusal,
+        };
+        format!("NotInstalled {}", self.broker_refusal_text(refusal))
     }
 
     /// A paste step the gate's remaining time does not cover: the paste stops before it.
@@ -25178,6 +25375,8 @@ mod tests {
         restore_fails: bool,
         /// Processes that read the replacement (0: without a window), and when.
         readers: Vec<(u32, Instant)>,
+        /// What the copy reports about its steps.
+        steps: SnapshotSteps,
     }
 
     const FAKE_BROKER_OWNER: usize = 7;
@@ -25243,6 +25442,10 @@ mod tests {
             InstallOutcome::Installed {
                 sequence: state.sequence,
             }
+        }
+
+        fn snapshot_steps(&self) -> SnapshotSteps {
+            self.0.lock().unwrap().steps
         }
 
         fn restore(&mut self, expected: Option<u32>, snapshot: &mut String) -> bool {
@@ -25757,6 +25960,99 @@ mod tests {
         assert_eq!(state.lock().unwrap().text, "user text");
         assert_eq!(state.lock().unwrap().empties, 0);
         assert!(begin_fake(&other, &brokers, Duration::from_secs(2)).is_ok());
+    }
+
+    /// Waits until the processor's lingering brokers are over and logs them; the broker lines.
+    fn logged_broker_ends(processor: &InputProcessor, receiver: &Receiver<String>) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while processor.clipboard_brokers.busy() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        processor.log_finished_clipboard_brokers();
+        receiver
+            .try_iter()
+            .filter(|record| record.contains("phase=broker_end"))
+            .collect()
+    }
+
+    #[test]
+    fn a_broker_the_worker_stopped_waiting_for_says_why_when_it_ends() {
+        let (processor, receiver) = processor_with_diagnostics();
+        let state = fake_clipboard("user text");
+        {
+            let mut state = state.lock().unwrap();
+            state.snapshot_delay = Duration::from_millis(60);
+            state.open_fails = true;
+            state.holder = std::process::id();
+            state.steps = SnapshotSteps {
+                get_ms: 1,
+                enum_ms: 2,
+                read_ms: 4400,
+                formats: 4,
+                slowest_format: 13,
+                slowest_ms: 4400,
+            };
+        }
+        assert!(matches!(
+            begin_fake(
+                &state,
+                &processor.clipboard_brokers,
+                Duration::from_millis(10)
+            ),
+            Err(ClipboardBeginFailure::NotInstalled(None))
+        ));
+        let lines = logged_broker_ends(&processor, &receiver);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("result=Untouched reason=Open attempts=1 holder="),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains("holder=none"), "{lines:?}");
+        assert!(
+            lines[0].contains(
+                "get_ms=1 enum_ms=2 read_ms=4400 formats=4 slowest_format=cf13 slowest_ms=4400"
+            ),
+            "{lines:?}"
+        );
+        assert!(lines[0].contains("snapshot_ms="), "{lines:?}");
+        assert!(!lines[0].contains("user text"));
+    }
+
+    #[test]
+    fn a_broker_times_its_copy_of_the_users_clipboard() {
+        let brokers = ClipboardBrokers::default();
+        let state = fake_clipboard("user text");
+        state.lock().unwrap().snapshot_delay = Duration::from_millis(40);
+        let clipboard = begin_fake(&state, &brokers, Duration::from_secs(2)).unwrap();
+        let timings = clipboard.timings();
+        assert!(timings.snapshot_ms >= 40, "{timings:?}");
+        assert!(timings.snapshot_ms < 2000, "{timings:?}");
+    }
+
+    #[test]
+    fn a_broker_that_refuses_in_time_is_logged_with_its_reason_too() {
+        let (processor, receiver) = processor_with_diagnostics();
+        let state = fake_clipboard("user text");
+        state.lock().unwrap().snapshot_failures = 10;
+        assert!(matches!(
+            begin_fake(&state, &processor.clipboard_brokers, Duration::from_secs(2)),
+            Err(ClipboardBeginFailure::NotInstalled(Some(_)))
+        ));
+        let lines = logged_broker_ends(&processor, &receiver);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("result=Untouched reason=Snapshot attempts=3 holder=none"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_clipboard_format_is_named_without_its_content() {
+        use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+        assert_eq!(clipboard_format_label(13), "cf13");
+        assert_eq!(clipboard_format_label(0), "cf0");
+        let registered = unsafe { RegisterClipboardFormatW(w!("AKL Test Format")) };
+        assert_eq!(clipboard_format_label(registered), "AKL_Test_Format");
     }
 
     #[test]
