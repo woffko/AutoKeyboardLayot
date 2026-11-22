@@ -29612,6 +29612,74 @@ mod tests {
         );
     }
 
+    /// A copy that fails for a moment (a clipboard listener) is no unsaved clipboard: the setting
+    /// acts only after every attempt failed, and the user's clipboard comes back.
+    #[test]
+    fn a_copy_that_fails_only_for_a_moment_is_still_saved() {
+        let brokers = ClipboardBrokers::default();
+        brokers.set_replace_unsaved(true);
+        let state = fake_clipboard("user text");
+        state.lock().unwrap().snapshot_failures = CLIPBOARD_INSTALL_ATTEMPTS - 1;
+        let mut clipboard = begin_fake(&state, &brokers, Duration::from_secs(2)).unwrap();
+        assert!(clipboard.saved());
+        assert!(clipboard.restore());
+        assert_eq!(state.lock().unwrap().text, "user text");
+    }
+
+    /// An unsaved clipboard is reported when the replacement goes there, and not again by the
+    /// paths that report a clipboard that did not come back: before the Ctrl+V, and a broker the
+    /// worker stopped waiting for whose paste's target never read the replacement.
+    #[test]
+    fn an_unsaved_clipboard_is_not_reported_again_by_a_later_step() {
+        let failures = |processor: &InputProcessor| {
+            processor
+                .metrics
+                .clipboard_restore_failures
+                .load(Ordering::Acquire)
+        };
+        // A click before the Ctrl+V, and emptying the clipboard fails.
+        let (script, _steps, state) = scripted_paste();
+        {
+            let mut state = state.lock().unwrap();
+            state.snapshot_failures = 10;
+            state.restore_fails = true;
+        }
+        let (mut processor, _receiver) = paste_processor_with_log(test_foreground(), |metrics| {
+            script.after("begin", user_clicks(metrics))
+        });
+        processor.settings.replace_unsaved_clipboard = true;
+        assert_eq!(
+            run_paste(&processor, PastePatience::Manual),
+            TextEditAttempt::SelectionLeft { pasted: false }
+        );
+        assert_eq!(failures(&processor), 1);
+        // A paste that was not confirmed, whose target never reads the replacement.
+        let state = fake_clipboard("password");
+        state.lock().unwrap().snapshot_failures = 10;
+        let (mut script, _steps) = ScriptedPaste::new(PasteClipboard::Fake(
+            Arc::clone(&state),
+            Duration::from_millis(100),
+        ));
+        script.commits = VecDeque::from([ReplayAttempt::Cancelled, ReplayAttempt::Cancelled]);
+        let (mut processor, receiver) = paste_processor_with_log(test_foreground(), |_| script);
+        processor.settings.replace_unsaved_clipboard = true;
+        let _ = run_paste(&processor, PastePatience::Manual);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while processor.clipboard_brokers.busy() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        processor.log_finished_clipboard_brokers();
+        let ends: Vec<String> = receiver
+            .try_iter()
+            .filter(|record| record.contains("phase=broker_end"))
+            .collect();
+        assert!(
+            ends.iter().any(|record| record.contains("result=Unread")),
+            "{ends:?}"
+        );
+        assert_eq!(failures(&processor), 1);
+    }
+
     /// CLIP1, the owner's decision: a Pause whose clipboard could not be taken, in a field that
     /// does not show the selection gone, changed no text. Automatic conversion stays on; the word
     /// may still be selected, so the held keys stay kept for recovery as before.
