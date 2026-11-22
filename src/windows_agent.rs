@@ -31136,6 +31136,16 @@ public class AklWindowlessReader : Form {
         route: &str,
         scenario: impl FnOnce(&DesktopTyping) -> Vec<(String, String, String)>,
     ) {
+        on_the_desktop_configured(route, |_| {}, scenario);
+    }
+
+    /// `on_the_desktop_with_conversion_on_enter` with the configuration changed by `configure`
+    /// first.
+    fn on_the_desktop_configured(
+        route: &str,
+        configure: impl FnOnce(&mut ConfigurationDocument),
+        scenario: impl FnOnce(&DesktopTyping) -> Vec<(String, String, String)>,
+    ) {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList;
         use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, WM_CLOSE};
         let mut layouts = [HKL::default(); 16];
@@ -31159,6 +31169,7 @@ public class AklWindowlessReader : Form {
         let rule = format!("powershell.exe = {route}");
         document.backend_rules =
             BackendRules::from_lines([rule.as_str(), "* = capability-probe"]).expect("rules");
+        configure(&mut document);
         fs::write(
             directory.join("config.ini"),
             document.to_text().expect("configuration"),
@@ -31644,6 +31655,310 @@ public class AklWindowlessReader : Form {
     #[ignore = "types into a window on the desktop: run it alone in an interactive session on the test VM"]
     fn the_agent_on_the_desktop_keeps_the_layout_of_words_two_layouts_type_alike_by_replay() {
         desktop_words_two_layouts_type_alike("physical-replay");
+    }
+
+    /// A clipboard that cannot be copied, as a remote-control client's file copy left one on the
+    /// owner's computer: virtual files (`FileGroupDescriptorW`, `FileContents`) announced for
+    /// delayed rendering and never rendered. Their window lives on a thread of its own that
+    /// answers messages, so reading them fails at once instead of waiting.
+    struct UnreadableClipboard {
+        window: usize,
+        thread_id: u32,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl UnreadableClipboard {
+        fn put() -> Self {
+            use windows::Win32::System::DataExchange::{
+                RegisterClipboardFormatW, SetClipboardData,
+            };
+            use windows::Win32::System::Threading::GetCurrentThreadId;
+            use windows::Win32::UI::WindowsAndMessaging::GetMessageW;
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let thread = thread::spawn(move || {
+                let window = clipboard_test_window(w!("AutoKeyboardLayot unreadable clipboard"));
+                {
+                    let _open =
+                        ClipboardOpenGuard::open(window, CLIPBOARD_OPEN_RETRIES).expect("open");
+                    unsafe { EmptyClipboard() }.expect("empty");
+                    for name in [w!("FileGroupDescriptorW"), w!("FileContents")] {
+                        let format = unsafe { RegisterClipboardFormatW(name) };
+                        let _ = unsafe { SetClipboardData(format, None) };
+                    }
+                }
+                sender
+                    .send((window.0 as usize, unsafe { GetCurrentThreadId() }))
+                    .expect("window");
+                let mut message = MSG::default();
+                while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+                    unsafe {
+                        let _ = TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+                unsafe {
+                    let _ = DestroyWindow(window);
+                }
+            });
+            let (window, thread_id) = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the unreadable clipboard");
+            Self {
+                window,
+                thread_id,
+                thread: Some(thread),
+            }
+        }
+
+        /// Whether the clipboard still holds the virtual files.
+        fn still_there(&self) -> bool {
+            (unsafe { GetClipboardOwner() }).is_ok_and(|owner| owner.0 as usize == self.window)
+        }
+    }
+
+    impl Drop for UnreadableClipboard {
+        fn drop(&mut self) {
+            use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// UC1 on the desktop: Pause and an automatic conversion in a field the agent pastes into,
+    /// while the clipboard holds virtual files that cannot be read. Without
+    /// `replace_unsaved_clipboard` the words stay and so do the files; with it the words are
+    /// converted and the clipboard is empty after them.
+    fn desktop_paste_over_an_unreadable_clipboard(replace: bool) {
+        use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+        on_the_desktop_configured(
+            "protected-paste",
+            |document| document.settings.replace_unsaved_clipboard = replace,
+            |typing| {
+                let mut outcomes: Vec<(String, String, String)> = Vec::new();
+                let files = UnreadableClipboard::put();
+                assert!(files.still_there(), "the test could not set the clipboard");
+                // Pause.
+                typing.field.set_text("");
+                typing.to_english();
+                typing.type_keys(&KEYS_G_H_B_D_T_N);
+                let typed = typing.text("");
+                typing.type_keys(&[VK_PAUSE]);
+                let paused = typing.text(&typed);
+                let expected = if replace { "привет" } else { "ghbdtn" };
+                eprintln!(
+                    "pause: converted={} files_left={}",
+                    paused == "привет",
+                    files.still_there()
+                );
+                outcomes.push(("pause".to_owned(), paused, expected.to_owned()));
+                outcomes.push((
+                    "files after the pause".to_owned(),
+                    files.still_there().to_string(),
+                    (!replace).to_string(),
+                ));
+                let text_left =
+                    unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)) }.is_ok();
+                outcomes.push((
+                    "text on the clipboard after the pause".to_owned(),
+                    text_left.to_string(),
+                    "false".to_owned(),
+                ));
+                // An automatic conversion over the same clipboard, put back for it.
+                drop(files);
+                let files = UnreadableClipboard::put();
+                typing.field.set_text("");
+                typing.to_english();
+                typing.type_keys(&KEYS_G_H_B_D_T_N);
+                typing.type_keys(&[VK_SPACE]);
+                let automatic = typing.text("ghbdtn ");
+                let expected = if replace { "привет " } else { "ghbdtn " };
+                eprintln!(
+                    "automatic: converted={} files_left={}",
+                    automatic == "привет ",
+                    files.still_there()
+                );
+                outcomes.push(("automatic".to_owned(), automatic, expected.to_owned()));
+                outcomes.push((
+                    "files after the automatic conversion".to_owned(),
+                    files.still_there().to_string(),
+                    (!replace).to_string(),
+                ));
+                drop(files);
+                outcomes
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "types into a window on the desktop: run it alone in an interactive session on the test VM"]
+    fn the_agent_on_the_desktop_leaves_a_word_over_an_unreadable_clipboard_by_default() {
+        desktop_paste_over_an_unreadable_clipboard(false);
+    }
+
+    #[test]
+    #[ignore = "types into a window on the desktop: run it alone in an interactive session on the test VM"]
+    fn the_agent_on_the_desktop_pastes_over_an_unreadable_clipboard_when_allowed() {
+        desktop_paste_over_an_unreadable_clipboard(true);
+    }
+
+    /// UC1 on the desktop: a remote-control client's window (here a copy of PowerShell named
+    /// rustadmin.exe) sends the keyboard to another computer. A word and a Space typed there are
+    /// not converted, no gate is armed, and automatic conversion stays on: the next word in an
+    /// ordinary field is converted.
+    #[test]
+    #[ignore = "types into a window on the desktop: run it alone in an interactive session on the test VM"]
+    fn the_agent_on_the_desktop_converts_nothing_in_a_remote_control_client_and_stays_on() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, WM_CLOSE, WM_GETTEXT, WM_INPUTLANGCHANGEREQUEST,
+        };
+        let profile =
+            std::env::temp_dir().join(format!("akl-remote-acceptance-{}", std::process::id()));
+        let directory = profile.join("AutoKeyboardLayot");
+        fs::create_dir_all(&directory).expect("profile");
+        let remote_host = profile.join("rustadmin.exe");
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let powershell =
+            PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        fs::copy(&powershell, &remote_host).expect("copy PowerShell");
+        let script = profile.join("akl-remote-form.ps1");
+        fs::write(&script, PRIVACY_FORM_SCRIPT).expect("form script");
+        let mut document = ConfigurationDocument::default();
+        document.settings.diagnostics_enabled = true;
+        document.settings.suppress_after_manual_layout_change = false;
+        document.backend_rules = BackendRules::from_lines([
+            "powershell.exe = protected-paste",
+            "rustadmin.exe = protected-paste",
+            "* = capability-probe",
+        ])
+        .expect("rules");
+        fs::write(
+            directory.join("config.ini"),
+            document.to_text().expect("configuration"),
+        )
+        .expect("configuration");
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", &profile);
+        }
+        LOG_POSITIVE_PRIVACY.store(true, Ordering::Release);
+        let escape = [
+            keyboard_input(VK_ESCAPE, 0, Default::default()),
+            keyboard_input(VK_ESCAPE, 0, KEYEVENTF_KEYUP),
+        ];
+        assert!(send_input_batch(&escape));
+        let ordinary =
+            PrivacyForm::start(&powershell, &script, "AutoKeyboardLayot ordinary form", 60);
+        let remote = PrivacyForm::start(
+            &remote_host,
+            &script,
+            "AutoKeyboardLayot remote-control form",
+            320,
+        );
+        ordinary.activate();
+        let agent = thread::spawn(run);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let agent_window = loop {
+            if let Ok(window) = unsafe { FindWindowW(WINDOW_CLASS, None) } {
+                break window;
+            }
+            assert!(Instant::now() < deadline, "the agent did not start");
+            thread::sleep(Duration::from_millis(50));
+        };
+        drop(std::panic::take_hook());
+        thread::sleep(Duration::from_secs(2));
+        let tap = |keys: &[VIRTUAL_KEY]| {
+            for &key in keys {
+                let scan = unsafe { MapVirtualKeyW(u32::from(key.0), MAPVK_VK_TO_VSC) } as u16;
+                for flags in [Default::default(), KEYEVENTF_KEYUP] {
+                    let input =
+                        keyboard_input_with_marker(key, scan, flags, ACCEPTANCE_TYPING_MARKER);
+                    assert!(send_input_batch(&[input]));
+                    thread::sleep(Duration::from_millis(40));
+                }
+            }
+        };
+        let to_english = |context: ForegroundContext| {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(context.hwnd as *mut c_void)),
+                    WM_INPUTLANGCHANGEREQUEST,
+                    WPARAM(0),
+                    LPARAM(0x0409_0409),
+                );
+            }
+            thread::sleep(Duration::from_millis(1500));
+        };
+        let text_of = |context: ForegroundContext| {
+            let mut buffer = [0u16; 256];
+            let copied = DesktopField::send(
+                context.focus,
+                WM_GETTEXT,
+                buffer.len(),
+                buffer.as_mut_ptr() as isize,
+            );
+            String::from_utf16_lossy(&buffer[..copied.min(buffer.len())])
+        };
+        let mut outcomes = Vec::new();
+        for round in 0..3 {
+            let context = remote.activate();
+            to_english(context);
+            tap(&KEYS_G_H_B_D_T_N);
+            tap(&[VK_SPACE]);
+            thread::sleep(Duration::from_millis(1500));
+            let text = text_of(context);
+            eprintln!(
+                "remote {round}: left={}",
+                text.ends_with("ghbdtn ") && !text.contains("привет")
+            );
+            outcomes.push((format!("remote {round}"), text.ends_with("ghbdtn "), true));
+            let context = ordinary.activate();
+            to_english(context);
+            let before = text_of(context);
+            tap(&KEYS_G_H_B_D_T_N);
+            tap(&[VK_SPACE]);
+            thread::sleep(Duration::from_millis(1500));
+            let text = text_of(context);
+            let converted = text.strip_prefix(before.as_str()) == Some("привет ");
+            eprintln!("ordinary {round}: converted={converted}");
+            outcomes.push((format!("ordinary {round}"), converted, true));
+        }
+        let deadline = Instant::now() + Duration::from_millis(RETAINED_INPUT_LIFETIME_MS + 10_000);
+        while !agent.is_finished() && Instant::now() < deadline {
+            unsafe {
+                let _ = PostMessageW(Some(agent_window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            thread::sleep(Duration::from_secs(5));
+        }
+        let stopped = agent.join();
+        let log = fs::read_to_string(directory.join("diagnostics.log")).unwrap_or_default();
+        for line in log.lines() {
+            eprintln!("  {line}");
+        }
+        drop(ordinary);
+        drop(remote);
+        let _ = fs::remove_dir_all(&profile);
+        assert!(
+            matches!(stopped, Ok(Ok(()))),
+            "the agent did not stop cleanly"
+        );
+        for word in ["ghbdtn", "привет"] {
+            assert!(!log.contains(word), "the log holds a typed word");
+        }
+        assert!(
+            !log.contains("process=rustadmin.exe"),
+            "typing in the remote-control client was tracked"
+        );
+        assert!(
+            !log.contains("paused=true"),
+            "automatic conversion was paused"
+        );
+        for (case, got, expected) in outcomes {
+            assert_eq!(got, expected, "{case}");
+        }
     }
 
     /// What the test's Windows Terminal prints and copies: the agent's log must not hold it.
