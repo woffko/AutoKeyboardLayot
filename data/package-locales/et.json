@@ -76,6 +76,7 @@
     "general.single_letter_words": "Paranda ühetähelised sõnad automaatselt (näiteks z → я)",
     "general.layout_model": "Eksperimentaalne paigutusmudel EN/RU/ET sõnadele, mida sõnastikes pole",
     "general.convert_on_enter": "Teisenda sõna ka enne Enterit (Enter ootab, kuni sõna on teisendatud)",
+    "general.replace_unsaved_clipboard": "Kleebi teisendatud sõna ka siis, kui lõikelauda ei saa salvestada (selle sisu kaob)",
     "general.conversion_sound": "Vaikne pehme heli sõna teisendamisel",
     "general.offer_exclusion": "Paku pärast tagasivõtmist sõna välistamist",
     "general.offer_dictionary": "Paku pärast sundteisendust sõna lisamist sõnastikku",

@@ -38,6 +38,10 @@ pub struct Settings {
     pub diagnostics_enabled: bool,
     /// The word before an Enter is converted too, the Enter held until it is (off by default).
     pub convert_on_enter: bool,
+    /// A paste goes ahead even when the user's clipboard cannot be copied (virtual files a
+    /// program no longer provides): the clipboard is emptied after it, and what it held is lost
+    /// (off by default).
+    pub replace_unsaved_clipboard: bool,
     pub suppress_after_backspace: bool,
     pub suppress_after_delete: bool,
     pub suppress_after_left: bool,
@@ -90,6 +94,7 @@ impl Default for Settings {
             conversion_sound: false,
             diagnostics_enabled: false,
             convert_on_enter: false,
+            replace_unsaved_clipboard: false,
             suppress_after_backspace: true,
             suppress_after_delete: true,
             suppress_after_left: true,
@@ -222,6 +227,7 @@ impl Settings {
                 "conversion_sound" => &mut settings.conversion_sound,
                 "diagnostics_enabled" => &mut settings.diagnostics_enabled,
                 "convert_on_enter" => &mut settings.convert_on_enter,
+                "replace_unsaved_clipboard" => &mut settings.replace_unsaved_clipboard,
                 "suppress_after_backspace" => &mut settings.suppress_after_backspace,
                 "suppress_after_delete" => &mut settings.suppress_after_delete,
                 "suppress_after_left" => &mut settings.suppress_after_left,
@@ -281,6 +287,7 @@ impl Settings {
              conversion_sound={}\n\
              diagnostics_enabled={}\n\
              convert_on_enter={}\n\
+             replace_unsaved_clipboard={}\n\
              suppress_after_backspace={}\n\
              suppress_after_delete={}\n\
              suppress_after_left={}\n\
@@ -303,6 +310,7 @@ impl Settings {
             self.conversion_sound,
             self.diagnostics_enabled,
             self.convert_on_enter,
+            self.replace_unsaved_clipboard,
             self.suppress_after_backspace,
             self.suppress_after_delete,
             self.suppress_after_left,
@@ -358,6 +366,7 @@ fn is_known_key(key: &str) -> bool {
             | "conversion_sound"
             | "diagnostics_enabled"
             | "convert_on_enter"
+            | "replace_unsaved_clipboard"
             | "suppress_after_backspace"
             | "suppress_after_delete"
             | "suppress_after_left"
@@ -590,6 +599,26 @@ mod tests {
         assert!(parsed.convert_on_enter);
         assert!(parsed.to_text().contains("convert_on_enter=true\n"));
         assert_eq!(Settings::from_text(&parsed.to_text()), parsed);
+    }
+
+    #[test]
+    fn pasting_over_a_clipboard_that_cannot_be_saved_is_off_until_turned_on() {
+        assert!(!Settings::default().replace_unsaved_clipboard);
+        assert!(
+            Settings::default()
+                .to_text()
+                .contains("replace_unsaved_clipboard=false\n")
+        );
+        let parsed = Settings::try_from_text("replace_unsaved_clipboard=yes").unwrap();
+        assert!(parsed.replace_unsaved_clipboard);
+        assert!(
+            parsed
+                .to_text()
+                .contains("replace_unsaved_clipboard=true\n")
+        );
+        assert_eq!(Settings::from_text(&parsed.to_text()), parsed);
+        // A wrong value is refused by the strict parser, as for every switch.
+        assert!(Settings::try_from_text("replace_unsaved_clipboard=sometimes").is_err());
     }
 
     #[test]

@@ -378,6 +378,15 @@ completed is put back at once, and only then. The restored item carries the
 history, cloud and monitoring opt-outs it lacked, so it does not come back as a
 new copy in clipboard history. Password, excluded,
 elevated, non-materializable clipboard, and ambiguous UIA contexts fail closed.
+A clipboard that cannot be copied whole leaves the word alone, for example virtual
+files (`FileGroupDescriptorW`) that their program no longer provides, as a
+remote-control client's file copy can leave them. With `replace_unsaved_clipboard`
+(off by default, "Paste the converted word even when the clipboard cannot be saved"
+in the settings) the paste goes ahead once the copy failed at every attempt, and the
+clipboard is emptied afterwards: what it held is lost. The tray says once that the
+clipboard was not restored, and the log records `saved=false` on the
+`phase=clipboard_prepare result=ready` line. A clipboard that another program holds
+open, or that changes meanwhile, is never replaced this way.
 A clipboard that cannot be taken in time (it belongs to a window that does not
 answer) leaves the word alone: an automatic conversion waits 0.2 seconds for it,
 Pause 0.5 seconds, and neither counts it as a failed edit; a broker that took too
@@ -767,10 +776,14 @@ known or a higher integrity level (its input may legitimately never reach the
 hooks), or when nothing is in the foreground; it acts at most once per 15 seconds
 and four times an hour, after which a tray notice says the hooks are unstable. It
 also leaves the hooks alone while a full-screen program (most games), a VMware,
-VirtualBox or Hyper-V console or a Remote Desktop window is in the foreground:
+VirtualBox or Hyper-V console, a Remote Desktop window or a remote-control client
+(rustadmin, RustDesk, AnyDesk, TeamViewer, Radmin Viewer) is in the foreground:
 these take the keyboard with a hook of their own, so silence proves nothing there,
 and reinstalling only fought them. The hooks are judged again once another window
-is in the foreground.
+is in the foreground. A remote-control client also sends the keyboard to another
+computer, so what is typed in its window is not text on this one: nothing is
+tracked or converted there (the tray's privacy reason is `remote-input`), and its
+hook taking a Space can no longer break a gate and pause automatic conversion.
 A failed installation is retried with backoff (1 s up to 30 s) and reported after
 the third failure. Tray updates are limited to two per second and wait while the
 correction gate holds keys, because the shell call can block on an unresponsive

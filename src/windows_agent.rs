@@ -24,7 +24,8 @@ use autokeyboardlayot::rate_limit::RateLimit;
 use autokeyboardlayot::tray_visual::{self, TrayVisual};
 use autokeyboardlayot::ui_guard::{
     ForegroundPrivilege, HookSilence, HookWatchdog, PointerMotion, SilentHook, TrayThrottle,
-    WatchdogAction, WatchdogFacts, captures_keyboard, retry_delay, silent_hook,
+    WatchdogAction, WatchdogFacts, captures_keyboard, retry_delay, sends_keyboard_elsewhere,
+    silent_hook,
 };
 use autokeyboardlayot::windows_input_profiles::KeyboardProfileCache;
 use ui_localization::{tr, tr_format};
@@ -317,6 +318,7 @@ const PRIVACY_PASSWORD: u8 = 1;
 const PRIVACY_EXCLUDED: u8 = 2;
 const PRIVACY_UNAVAILABLE: u8 = 3;
 const PRIVACY_ELEVATED: u8 = 4;
+const PRIVACY_REMOTE: u8 = 5;
 const BACKEND_OBSERVE_ONLY: u8 = 0;
 const BACKEND_PROTECTED_PASTE: u8 = 1;
 const BACKEND_PHYSICAL_REPLAY: u8 = 2;
@@ -1352,7 +1354,13 @@ enum BrokerWait {
 
 #[derive(Debug, Clone, Copy)]
 enum ClipboardBrokerResponse {
-    Installed { sequence: u32, owner: usize },
+    /// `saved`: the user's clipboard was copied first. Without a copy (see
+    /// `ClipboardBrokers::replace_unsaved`) it is emptied instead of put back.
+    Installed {
+        sequence: u32,
+        owner: usize,
+        saved: bool,
+    },
     Finished(bool),
     Failed(BrokerRefusal),
 }
@@ -1442,6 +1450,8 @@ struct BrokerReport {
     end: BrokerEnd,
     refusal: Option<BrokerRefusal>,
     timings: BrokerTimings,
+    /// The replacement went on a clipboard that was not copied (already reported).
+    unsaved: bool,
 }
 
 /// How a clipboard broker ended; logged for a broker the worker stopped waiting for.
@@ -1487,6 +1497,11 @@ struct BrokerShared {
     /// The broker's own refusal: a worker that stopped waiting no longer receives it.
     refusal: Mutex<Option<BrokerRefusal>>,
     timings: Mutex<BrokerTimings>,
+    /// The owner's setting `replace_unsaved_clipboard` when the broker started.
+    replace_unsaved: AtomicBool,
+    /// The replacement went on a clipboard that was not copied: its loss is counted once, when it
+    /// is installed.
+    unsaved: AtomicBool,
 }
 
 impl BrokerShared {
@@ -1533,9 +1548,16 @@ impl BrokerShared {
 #[derive(Default)]
 struct ClipboardBrokers {
     lingering: RefCell<Vec<(JoinHandle<()>, Arc<BrokerShared>)>>,
+    /// The owner's setting `replace_unsaved_clipboard`: a clipboard that cannot be copied is
+    /// replaced anyway and emptied after the paste.
+    replace_unsaved: Cell<bool>,
 }
 
 impl ClipboardBrokers {
+    fn set_replace_unsaved(&self, replace: bool) {
+        self.replace_unsaved.set(replace);
+    }
+
     fn busy(&self) -> bool {
         self.lingering
             .borrow()
@@ -1570,6 +1592,7 @@ impl ClipboardBrokers {
                     end: shared.end(),
                     refusal: shared.refusal(),
                     timings: shared.timings(),
+                    unsaved: shared.unsaved.load(Ordering::Acquire),
                 });
             } else {
                 index += 1;
@@ -1628,6 +1651,8 @@ trait ClipboardSystem {
     fn snapshot_steps(&self) -> SnapshotSteps {
         SnapshotSteps::default()
     }
+    /// A copy of an empty clipboard: restoring it empties the clipboard.
+    fn empty_snapshot(&self) -> Self::Snapshot;
 }
 
 /// The broker's work: copy the user's clipboard, put the replacement there, report it, and on
@@ -1643,10 +1668,20 @@ fn run_clipboard_broker<S: ClipboardSystem>(
 ) {
     let mut attempts = 1;
     let started = Instant::now();
+    let mut saved = true;
     let (mut snapshot, sequence) = loop {
         let before = system.sequence();
         let copying = Instant::now();
-        let copy = system.snapshot();
+        let mut copy = system.snapshot();
+        // The owner's setting: a clipboard whose copy failed at every attempt is replaced anyway,
+        // and emptied when the paste is over. What it held is lost; the worker reports that.
+        if copy.is_none()
+            && attempts >= CLIPBOARD_INSTALL_ATTEMPTS
+            && shared.replace_unsaved.load(Ordering::Acquire)
+        {
+            copy = Some(system.empty_snapshot());
+            saved = false;
+        }
         let mut timings = BrokerTimings {
             snapshot_ms: elapsed_millis(copying),
             install_ms: 0,
@@ -1665,7 +1700,10 @@ fn run_clipboard_broker<S: ClipboardSystem>(
                 timings.attempts_ms = elapsed_millis(started);
                 shared.note_timings(timings);
                 match outcome {
-                    InstallOutcome::Installed { sequence } => break (snapshot, sequence),
+                    InstallOutcome::Installed { sequence } => {
+                        shared.unsaved.store(!saved, Ordering::Release);
+                        break (snapshot, sequence);
+                    }
                     InstallOutcome::Untouched(reason) => reason,
                     InstallOutcome::Emptied { sequence } => {
                         let end = if system.restore(Some(sequence), &mut snapshot) {
@@ -1709,6 +1747,7 @@ fn run_clipboard_broker<S: ClipboardSystem>(
     let _ = responses.send(ClipboardBrokerResponse::Installed {
         sequence,
         owner: system.owner(),
+        saved,
     });
     let mut waited = system.wait(Some(commands), None);
     let end = loop {
@@ -1864,6 +1903,8 @@ struct ProtectedClipboard<'a> {
     submitted_at: Option<Instant>,
     /// The last command was not answered in time: the broker finishes on its own.
     lingering: bool,
+    /// The user's clipboard was copied before the replacement went there.
+    saved: bool,
 }
 
 impl<'a> ProtectedClipboard<'a> {
@@ -1906,6 +1947,9 @@ impl<'a> ProtectedClipboard<'a> {
         let (command_sender, command_receiver) = sync_channel(1);
         let (response_sender, response_receiver) = sync_channel(1);
         let shared = Arc::new(BrokerShared::default());
+        shared
+            .replace_unsaved
+            .store(brokers.replace_unsaved.get(), Ordering::Release);
         let worker = spawn_clipboard_broker(
             text.to_owned(),
             make,
@@ -1914,7 +1958,11 @@ impl<'a> ProtectedClipboard<'a> {
             response_sender,
         );
         match response_receiver.recv_timeout(install_timeout) {
-            Ok(ClipboardBrokerResponse::Installed { sequence, owner }) => Ok(Self {
+            Ok(ClipboardBrokerResponse::Installed {
+                sequence,
+                owner,
+                saved,
+            }) => Ok(Self {
                 owner,
                 temporary_sequence: sequence,
                 target_process: target.0,
@@ -1928,6 +1976,7 @@ impl<'a> ProtectedClipboard<'a> {
                 active: true,
                 submitted_at: None,
                 lingering: false,
+                saved,
             }),
             answer => {
                 shared.cancelled.store(true, Ordering::Release);
@@ -1948,6 +1997,12 @@ impl<'a> ProtectedClipboard<'a> {
     /// How long the broker's copy of the user's clipboard and its installation took.
     fn timings(&self) -> BrokerTimings {
         self.shared.timings()
+    }
+
+    /// Whether the user's clipboard was copied before the replacement went there; without a copy
+    /// it is emptied after the paste.
+    fn saved(&self) -> bool {
+        self.saved
     }
 
     /// The Ctrl+V is about to be sent: from now on the replacement stays until the paste was
@@ -2287,6 +2342,10 @@ impl ClipboardSystem for SystemClipboard {
 
     fn snapshot_steps(&self) -> SnapshotSteps {
         self.steps
+    }
+
+    fn empty_snapshot(&self) -> Self::Snapshot {
+        Vec::new()
     }
 }
 
@@ -8477,6 +8536,8 @@ impl InputProcessor {
         install_timeout: Duration,
         target_process: u32,
     ) -> core::result::Result<ProtectedClipboard<'_>, ClipboardBeginFailure> {
+        self.clipboard_brokers
+            .set_replace_unsaved(self.settings.replace_unsaved_clipboard);
         #[cfg(test)]
         if let Some(seam) = &self.paste_seam {
             return seam.borrow_mut().begin(
@@ -8711,7 +8772,8 @@ impl InputProcessor {
                     Self::broker_timings_text(report.timings)
                 ),
             );
-            if matches!(report.end, BrokerEnd::NotRestored | BrokerEnd::Unread) {
+            // A clipboard that was not copied was reported when the replacement went there.
+            if matches!(report.end, BrokerEnd::NotRestored | BrokerEnd::Unread) && !report.unsaved {
                 self.count_clipboard_not_restored();
             }
         }
@@ -10982,6 +11044,12 @@ impl InputProcessor {
             (Some(path), _, _) if self.exclusion_policy.is_excluded(&path) => {
                 Some(PrivacyBlockReason::ExcludedProcess)
             }
+            // A remote-control client sends the keys to another computer, and its own hook takes
+            // them: a gate armed there would only be broken by that hook and pause automatic
+            // conversion.
+            (Some(path), _, _) if sends_keyboard_elsewhere(&path) => {
+                Some(PrivacyBlockReason::RemoteInput)
+            }
             (Some(_), Some(target), Some(current)) if target > current => {
                 Some(PrivacyBlockReason::ElevatedProcess)
             }
@@ -11949,7 +12017,13 @@ impl InputProcessor {
                 }
             };
         let clipboard_current = clipboard.is_current();
-        self.diagnostic("paste", format!("sequence={input_sequence} phase=clipboard_prepare result=ready current={clipboard_current} elapsed_ms={} {}", started.elapsed().as_millis(), Self::broker_timings_text(clipboard.timings())));
+        let saved = clipboard.saved();
+        self.diagnostic("paste", format!("sequence={input_sequence} phase=clipboard_prepare result=ready current={clipboard_current} saved={saved} elapsed_ms={} {}", started.elapsed().as_millis(), Self::broker_timings_text(clipboard.timings())));
+        if !saved {
+            // The user's clipboard could not be copied and is gone with this paste (the owner's
+            // setting `replace_unsaved_clipboard`): the tray says so, once.
+            self.count_clipboard_not_restored();
+        }
         let submit_fits = budget.allows_submit(Instant::now());
         if !clipboard_current
             || !submit_fits
@@ -11958,7 +12032,7 @@ impl InputProcessor {
             // Nothing was sent yet, so putting the user's clipboard back cannot reach the field.
             let restored = clipboard.restore();
             self.diagnostic("paste", format!("sequence={input_sequence} phase=before_submit result=cancelled restored={restored} budget_ok={submit_fits}"));
-            if !restored && !clipboard.restore_pending() {
+            if !restored && !clipboard.restore_pending() && saved {
                 self.count_clipboard_not_restored();
             }
             return self.abandon_selection(foreground, input_sequence, TextEditAttempt::Cancelled);
@@ -12041,7 +12115,7 @@ impl InputProcessor {
                 Duration::from_millis(PASTE_AFTER_LATE_COMMIT_MS),
             ));
             self.diagnostic("paste", format!("sequence={input_sequence} phase=clipboard_restore result={clipboard_restored} owned_before={owned_before_restore} elapsed_ms={}", started.elapsed().as_millis()));
-            if !clipboard_restored && !clipboard.restore_pending() {
+            if !clipboard_restored && !clipboard.restore_pending() && saved {
                 self.count_clipboard_not_restored();
             }
         }
@@ -14011,6 +14085,7 @@ const fn privacy_reason_code(reason: Option<PrivacyBlockReason>) -> u8 {
         Some(PrivacyBlockReason::PasswordField) => PRIVACY_PASSWORD,
         Some(PrivacyBlockReason::ExcludedProcess) => PRIVACY_EXCLUDED,
         Some(PrivacyBlockReason::ElevatedProcess) => PRIVACY_ELEVATED,
+        Some(PrivacyBlockReason::RemoteInput) => PRIVACY_REMOTE,
         Some(
             PrivacyBlockReason::InspectionUnavailable
             | PrivacyBlockReason::FieldInspectionUnavailable,
@@ -14026,6 +14101,7 @@ const fn privacy_reason_from_code(code: u8) -> Option<PrivacyBlockReason> {
         PRIVACY_PASSWORD => Some(PrivacyBlockReason::PasswordField),
         PRIVACY_EXCLUDED => Some(PrivacyBlockReason::ExcludedProcess),
         PRIVACY_ELEVATED => Some(PrivacyBlockReason::ElevatedProcess),
+        PRIVACY_REMOTE => Some(PrivacyBlockReason::RemoteInput),
         _ => Some(PrivacyBlockReason::InspectionUnavailable),
     }
 }
@@ -14036,6 +14112,7 @@ const fn privacy_reason_label(reason: u8) -> Option<&'static str> {
         PRIVACY_EXCLUDED => Some("excluded"),
         PRIVACY_UNAVAILABLE => Some("unavailable"),
         PRIVACY_ELEVATED => Some("elevated"),
+        PRIVACY_REMOTE => Some("remote-input"),
         _ => None,
     }
 }
@@ -23208,6 +23285,49 @@ mod tests {
         );
     }
 
+    /// UC1: a remote-control client's window sends the keyboard to another computer. The agent
+    /// arms no gate there and tracks no typing, as in an excluded program, and names the reason
+    /// apart. Remote Desktop and virtual machine consoles are not blocked.
+    #[test]
+    fn typing_in_a_remote_control_client_is_not_this_computers_text() {
+        let (mut processor, receiver) =
+            processor_in_field(r"C:\Program Files\RustAdmin\rustadmin.exe", None);
+        for (index, key) in [0x47u16, 0x48, 0x42].into_iter().enumerate() {
+            processor.process_key(letter(key, index as u64 + 1));
+        }
+        processor.process_key(test_raw_key(WM_KEYDOWN, VK_SPACE, 4, 0));
+        let records: Vec<String> = receiver.try_iter().collect();
+        assert!(records.is_empty(), "{records:?}");
+        assert_eq!(
+            processor.privacy_reason,
+            Some(PrivacyBlockReason::RemoteInput)
+        );
+        assert_eq!(
+            processor.metrics.privacy_reason.load(Ordering::Acquire),
+            PRIVACY_REMOTE
+        );
+        assert_eq!(privacy_reason_label(PRIVACY_REMOTE), Some("remote-input"));
+        assert_eq!(
+            privacy_reason_from_code(PRIVACY_REMOTE),
+            Some(PrivacyBlockReason::RemoteInput)
+        );
+        // No gate for a Space typed there.
+        assert!(!should_arm_space_decision_gate(
+            false,
+            true,
+            VK_SPACE.0,
+            true,
+            PRIVACY_REMOTE,
+            false,
+            true
+        ));
+        for image in [r"C:\Windows\System32\mstsc.exe", EDITOR] {
+            let (mut processor, _receiver) = processor_in_field(image, None);
+            processor.process_key(letter(0x47, 1));
+            assert_eq!(processor.privacy_reason, None, "{image}");
+        }
+    }
+
     #[test]
     fn the_first_keys_in_an_excluded_program_block_it_at_once_and_leave_no_line() {
         let (mut processor, foreground) = processor_typing_in(0x0409);
@@ -25543,6 +25663,10 @@ mod tests {
             self.0.lock().unwrap().steps
         }
 
+        fn empty_snapshot(&self) -> String {
+            String::new()
+        }
+
         fn restore(&mut self, expected: Option<u32>, snapshot: &mut String) -> bool {
             let delay = self.0.lock().unwrap().restore_delay;
             thread::sleep(delay);
@@ -26244,6 +26368,66 @@ mod tests {
             .and_then(|value| value.parse().ok())
             .unwrap_or_else(|| panic!("{lines:?}"));
         assert!((300..3000).contains(&attempts_ms), "{lines:?}");
+    }
+
+    /// UC1, the owner's setting `replace_unsaved_clipboard`: a clipboard that cannot be copied
+    /// (virtual files a program no longer provides) is replaced anyway, and emptied when the
+    /// paste is over. Without the setting the paste does not go ahead.
+    #[test]
+    fn a_clipboard_that_cannot_be_copied_is_replaced_and_emptied_only_when_allowed() {
+        let brokers = ClipboardBrokers::default();
+        let state = fake_clipboard("virtual files");
+        state.lock().unwrap().snapshot_failures = 10;
+        assert!(matches!(
+            begin_fake(&state, &brokers, Duration::from_secs(2)),
+            Err(ClipboardBeginFailure::NotInstalled(Some(BrokerRefusal {
+                reason: BrokerFailure::Snapshot,
+                ..
+            })))
+        ));
+        assert_eq!(state.lock().unwrap().empties, 0);
+        assert_eq!(state.lock().unwrap().text, "virtual files");
+        assert!(
+            reap_all(&brokers)
+                .iter()
+                .all(|end| *end == BrokerEnd::Untouched)
+        );
+
+        brokers.set_replace_unsaved(true);
+        state.lock().unwrap().snapshot_failures = 10;
+        let mut clipboard = begin_fake(&state, &brokers, Duration::from_secs(2)).unwrap();
+        assert!(!clipboard.saved());
+        assert_eq!(state.lock().unwrap().text, "привет");
+        assert!(clipboard.restore());
+        assert_eq!(state.lock().unwrap().text, "", "emptied, not put back");
+        drop(clipboard);
+        assert!(reap_all(&brokers).is_empty());
+
+        // A clipboard that was copied is put back as before.
+        state.lock().unwrap().snapshot_failures = 0;
+        let mut clipboard = begin_fake(&state, &brokers, Duration::from_secs(2)).unwrap();
+        assert!(clipboard.saved());
+        assert!(clipboard.restore());
+        assert_eq!(state.lock().unwrap().text, "");
+    }
+
+    /// The setting only covers a copy that failed: a clipboard another program holds open, or one
+    /// that changed meanwhile, is never replaced.
+    #[test]
+    fn a_clipboard_held_open_is_not_replaced_even_when_unsaved_ones_are() {
+        let brokers = ClipboardBrokers::default();
+        brokers.set_replace_unsaved(true);
+        let state = fake_clipboard("user text");
+        state.lock().unwrap().open_fails = true;
+        assert!(matches!(
+            begin_fake(&state, &brokers, Duration::from_secs(2)),
+            Err(ClipboardBeginFailure::NotInstalled(Some(BrokerRefusal {
+                reason: BrokerFailure::Open,
+                ..
+            })))
+        ));
+        assert_eq!(state.lock().unwrap().text, "user text");
+        assert_eq!(state.lock().unwrap().empties, 0);
     }
 
     #[test]
@@ -29355,6 +29539,77 @@ mod tests {
         );
         assert!(ready[0].contains(" snapshot_ms="), "{ready:?}");
         assert!(!ready[0].contains("password"), "{ready:?}");
+    }
+
+    /// UC1: with `replace_unsaved_clipboard`, a paste over a clipboard that cannot be copied
+    /// converts the word, empties the clipboard after it and counts the clipboard as not given
+    /// back, once; the log says the clipboard was not saved, never what it held.
+    #[test]
+    fn a_paste_over_a_clipboard_that_cannot_be_copied_follows_the_setting() {
+        for replace in [false, true] {
+            let (script, _steps, state) = scripted_paste();
+            state.lock().unwrap().snapshot_failures = 10;
+            let (mut processor, receiver) = paste_processor_with_log(test_foreground(), |_| script);
+            processor.settings.replace_unsaved_clipboard = replace;
+            let attempt = run_paste(&processor, PastePatience::Manual);
+            let failures = processor
+                .metrics
+                .clipboard_restore_failures
+                .load(Ordering::Acquire);
+            let prepare: Vec<String> = receiver
+                .try_iter()
+                .filter(|record| record.contains("phase=clipboard_prepare"))
+                .collect();
+            assert_eq!(prepare.len(), 1, "{prepare:?}");
+            assert!(!prepare[0].contains("password"), "{prepare:?}");
+            if replace {
+                assert_eq!(attempt, TextEditAttempt::Applied);
+                assert_eq!(state.lock().unwrap().text, "", "emptied after the paste");
+                assert_eq!(failures, 1, "the lost clipboard is reported once");
+                assert!(
+                    prepare[0].contains("result=ready") && prepare[0].contains(" saved=false"),
+                    "{prepare:?}"
+                );
+            } else {
+                assert_eq!(attempt, TextEditAttempt::Cancelled);
+                assert_eq!(state.lock().unwrap().text, "password");
+                assert_eq!(failures, 0);
+                assert!(
+                    prepare[0].contains("result=NotInstalled reason=Snapshot"),
+                    "{prepare:?}"
+                );
+            }
+        }
+    }
+
+    /// A clipboard that was not saved is reported once, also when emptying it fails later.
+    #[test]
+    fn a_clipboard_that_was_not_saved_is_reported_once_whatever_comes_after() {
+        let (script, _steps, state) = scripted_paste();
+        {
+            let mut state = state.lock().unwrap();
+            state.snapshot_failures = 10;
+            state.restore_fails = true;
+        }
+        let (mut processor, _receiver) = paste_processor_with_log(test_foreground(), |_| script);
+        processor.settings.replace_unsaved_clipboard = true;
+        // The edit is confirmed; only emptying the clipboard failed.
+        assert_eq!(
+            run_paste(&processor, PastePatience::Manual),
+            TextEditAttempt::AppliedClipboardNotRestored
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while processor.clipboard_brokers.busy() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        processor.log_finished_clipboard_brokers();
+        assert_eq!(
+            processor
+                .metrics
+                .clipboard_restore_failures
+                .load(Ordering::Acquire),
+            1
+        );
     }
 
     /// CLIP1, the owner's decision: a Pause whose clipboard could not be taken, in a field that
