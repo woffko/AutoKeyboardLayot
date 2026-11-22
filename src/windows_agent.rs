@@ -31805,10 +31805,10 @@ public class AklWindowlessReader : Form {
         desktop_paste_over_an_unreadable_clipboard(true);
     }
 
-    /// UC1 on the desktop: a remote-control client's window (here a copy of PowerShell named
-    /// rustadmin.exe) sends the keyboard to another computer. A word and a Space typed there are
-    /// not converted, no gate is armed, and automatic conversion stays on: the next word in an
-    /// ordinary field is converted.
+    /// UC1 on the desktop: a remote-control client's window (here a form in a copy of PowerShell
+    /// named rustadmin.exe) sends the keyboard to another computer. A word and a Space typed
+    /// there are not converted, no gate is armed, and automatic conversion stays on: the next word
+    /// in the field the other desktop tests paste into is converted.
     #[test]
     #[ignore = "types into a window on the desktop: run it alone in an interactive session on the test VM"]
     fn the_agent_on_the_desktop_converts_nothing_in_a_remote_control_client_and_stays_on() {
@@ -31850,15 +31850,16 @@ public class AklWindowlessReader : Form {
             keyboard_input(VK_ESCAPE, 0, KEYEVENTF_KEYUP),
         ];
         assert!(send_input_batch(&escape));
-        let ordinary =
-            PrivacyForm::start(&powershell, &script, "AutoKeyboardLayot ordinary form", 60);
+        let field_title = w!("AutoKeyboardLayot busy field");
+        let typing = DesktopTyping {
+            field: DesktopField::start(),
+        };
         let remote = PrivacyForm::start(
             &remote_host,
             &script,
             "AutoKeyboardLayot remote-control form",
             320,
         );
-        ordinary.activate();
         let agent = thread::spawn(run);
         let deadline = Instant::now() + Duration::from_secs(10);
         let agent_window = loop {
@@ -31915,14 +31916,12 @@ public class AklWindowlessReader : Form {
                 text.ends_with("ghbdtn ") && !text.contains("привет")
             );
             outcomes.push((format!("remote {round}"), text.ends_with("ghbdtn "), true));
-            let context = ordinary.activate();
-            to_english(context);
-            let before = text_of(context);
-            tap(&KEYS_G_H_B_D_T_N);
-            tap(&[VK_SPACE]);
-            thread::sleep(Duration::from_millis(1500));
-            let text = text_of(context);
-            let converted = text.strip_prefix(before.as_str()) == Some("привет ");
+            typing.field.come_forward(field_title);
+            typing.field.set_text("");
+            typing.to_english();
+            typing.type_keys(&KEYS_G_H_B_D_T_N);
+            typing.type_keys(&[VK_SPACE]);
+            let converted = typing.text("ghbdtn ") == "привет ";
             eprintln!("ordinary {round}: converted={converted}");
             outcomes.push((format!("ordinary {round}"), converted, true));
         }
@@ -31938,7 +31937,7 @@ public class AklWindowlessReader : Form {
         for line in log.lines() {
             eprintln!("  {line}");
         }
-        drop(ordinary);
+        drop(typing);
         drop(remote);
         let _ = fs::remove_dir_all(&profile);
         assert!(
@@ -32903,12 +32902,19 @@ public class AklPrivacyForm : Form {
         }
 
         /// Asks the form to come to the front with its user name box focused, and waits until it
-        /// is there.
+        /// is there. A form that cannot take the foreground itself (a notification of an earlier
+        /// test holds it, and Windows refuses SetForegroundWindow) is clicked, as the user would,
+        /// and asked again.
         fn activate(&self) -> ForegroundContext {
             use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
             let deadline = Instant::now() + Duration::from_secs(60);
+            let mut asked = 0;
             loop {
                 if let Ok(window) = unsafe { FindWindowW(None, PCWSTR(self.title.as_ptr())) } {
+                    if asked > 0 {
+                        bring_to_front(|| Some(window), self.child.id());
+                    }
+                    asked += 1;
                     DesktopField::send(window.0 as usize, Self::ACTIVATE, 0, 0);
                     let settled = Instant::now() + Duration::from_secs(2);
                     while Instant::now() < settled {
