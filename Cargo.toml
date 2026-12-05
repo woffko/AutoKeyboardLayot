@@ -75,7 +75,7 @@ slint-build = "=1.17.1"
 
 [target.'cfg(windows)'.dependencies]
 i-slint-backend-winit = { version = "=1.17.1", default-features = false, features = ["renderer-femtovg"] }
-windows = { version = "0.62.2", features = [
+windows = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
