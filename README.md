@@ -691,7 +691,12 @@ no failed edit either. Failures after the paste name their own reason in the
 tray: `text-commit` (the replacement did not show), `layout-switch` (the layout
 did not switch after it) or `clipboard-edit` (the paste chord was not sent
 whole). A physical replay whose keys were all sent but whose guard was lost
-while waiting for the field logs `result=applied-uncertain`.
+while waiting for the field logs `result=applied-uncertain`. A physical replay
+switches the layout first and waits up to 250 ms for it. When a busy program does not
+switch in time, nothing was erased or typed: the word stays as typed, automatic
+conversion stays on, and the log records `result=failed reason=layout-switch
+manual=false edit=none automatic=kept in_a_row=N`. Three such automatic conversions
+in a row, with no applied conversion between them, pause it (`layout-switch`).
 
 The privacy check asks Windows UI Automation about the focused field from a
 dedicated provider thread. If that provider stops answering (a call that never

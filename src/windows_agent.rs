@@ -262,6 +262,9 @@ const CLIPBOARD_AUTOMATIC_INSTALL_TIMEOUT_MS: u64 = 200;
 const VK_V_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0x56);
 const LAYOUT_SWITCH_TIMEOUT_MS: u64 = 250;
 const LAYOUT_STABLE_MS: u64 = 50;
+/// How many automatic conversions in a row may fail to switch the layout before automatic
+/// conversion pauses. Such a conversion changed no text, so one alone only costs its word.
+const LAYOUT_SWITCH_FAILURES_TO_PAUSE: u32 = 3;
 const REPLAY_COMMIT_MS: u64 = 50;
 const CORRECTION_GATE_MAX_HOLD_MS: u64 = 1_200;
 /// The desktop acceptance ends a gate early on the UI thread, while the worker still counts on all
@@ -2546,7 +2549,8 @@ enum ConversionFailureReason {
     ClipboardEdit = 7,
     InternalFault = 8,
     SelectionLeft = 9,
-    /// The replacement was pasted, but the keyboard layout did not switch after it.
+    /// The keyboard layout did not switch: after a paste that replaced the word, or for
+    /// `LAYOUT_SWITCH_FAILURES_TO_PAUSE` automatic physical replays in a row, which changed no text.
     LayoutSwitch = 10,
 }
 
@@ -8237,6 +8241,8 @@ struct InputProcessor {
     // The cancelled gate token at the time an automatic edit last failed (0 when none). An edit
     // that failed because of a gate abort forbids resuming after that abort (policy D1).
     failed_edit_gate_token: u64,
+    // Automatic conversions in a row whose layout did not switch, so that no text was sent.
+    layout_switch_failures: u32,
     // The configuration revision being applied; a contained panic rejects exactly this one.
     applying_configuration: Option<u64>,
 }
@@ -8412,6 +8418,7 @@ impl InputProcessor {
             sound_player: None,
             recovered_mid_word: false,
             failed_edit_gate_token: 0,
+            layout_switch_failures: 0,
             applying_configuration: None,
         }
     }
@@ -11484,6 +11491,7 @@ impl InputProcessor {
             pending.transaction.target_language,
         );
         self.commit_confirmed_layout(target_layout.0 as usize);
+        self.layout_switch_failures = 0;
         self.session.clear();
         self.renew_recent_privacy_ok(pending.foreground);
         if let Some(delimiter) = pending.transaction.delimiter {
@@ -11566,7 +11574,11 @@ impl InputProcessor {
                 self.record_manual_edit_failure("layout-switch");
                 return None;
             }
-            ReplayAttempt::Failed | ReplayAttempt::LayoutSwitchFailed => {
+            ReplayAttempt::LayoutSwitchFailed => {
+                self.record_automatic_switch_failure();
+                return None;
+            }
+            ReplayAttempt::Failed => {
                 self.record_conversion_failure(ConversionFailureReason::PhysicalEdit);
                 return None;
             }
@@ -12678,6 +12690,28 @@ impl InputProcessor {
         self.invalidate_conversion_state();
         self.suppress_session("manual-failure");
         self.layout_switch_in_flight = None;
+    }
+
+    /// The layout did not switch for an automatic physical replay (a busy program can take longer
+    /// than `LAYOUT_SWITCH_TIMEOUT_MS`), so nothing was erased or typed. The word stays as typed
+    /// and automatic conversion stays on; only `LAYOUT_SWITCH_FAILURES_TO_PAUSE` in a row pause it.
+    /// The word was given up before the edit, so the next one starts clean. A switch that comes
+    /// late is handled like one the user made.
+    fn record_automatic_switch_failure(&mut self) {
+        self.layout_switch_failures += 1;
+        let pauses = self.layout_switch_failures >= LAYOUT_SWITCH_FAILURES_TO_PAUSE;
+        self.diagnostic(
+            "conversion",
+            format!(
+                "result=failed reason=layout-switch manual=false edit=none automatic={} in_a_row={}",
+                if pauses { "paused" } else { "kept" },
+                self.layout_switch_failures
+            ),
+        );
+        if pauses {
+            self.layout_switch_failures = 0;
+            self.record_conversion_failure(ConversionFailureReason::LayoutSwitch);
+        }
     }
 
     fn record_conversion_failure(&mut self, reason: ConversionFailureReason) {
@@ -20697,6 +20731,77 @@ mod tests {
         processor.record_conversion_failure(ConversionFailureReason::PhysicalEdit);
         assert!(!metrics.auto_enabled.load(Ordering::Acquire));
         assert!(metrics.safety_paused.load(Ordering::Acquire));
+    }
+
+    /// A busy terminal once took longer than the switch timeout for one single-letter word, and
+    /// automatic conversion stayed off for hours although no text had been touched. The switch
+    /// fails here because the test's window is not the foreground one, so no input is sent.
+    #[test]
+    fn only_three_failed_layout_switches_in_a_row_pause_automatic_conversion() {
+        let (mut processor, receiver) = processor_in_field(EDITOR, None);
+        let metrics = Arc::clone(&processor.metrics);
+        metrics.auto_enabled.store(true, Ordering::Release);
+        metrics.active_gate_token.store(5, Ordering::Release);
+        metrics.forwarded_input_sequence.store(5, Ordering::Release);
+        let target = HKL(0x7777 as *mut c_void);
+        let convert = |processor: &mut InputProcessor| {
+            pending_word(processor, 5);
+            let mut pending = processor.pending_conversion.take().unwrap();
+            pending.replay_keys = vec![ReplayKey {
+                scan_code: 0x2c,
+                shift: false,
+                caps_lock: false,
+                extended: false,
+            }];
+            let strategy = processor.complete_physical_conversion(&pending, 5, target);
+            assert_eq!(strategy, None);
+        };
+        processor.remember_word_language(Language::English);
+        new_log_lines(&receiver);
+
+        for in_a_row in 1..LAYOUT_SWITCH_FAILURES_TO_PAUSE {
+            let epoch = metrics.input_epoch.load(Ordering::Acquire);
+            convert(&mut processor);
+            assert!(logged(
+                &new_log_lines(&receiver),
+                "conversion",
+                &format!(
+                    "result=failed reason=layout-switch manual=false edit=none automatic=kept in_a_row={in_a_row}"
+                )
+            ));
+            assert!(metrics.auto_enabled.load(Ordering::Acquire));
+            assert!(!metrics.safety_paused.load(Ordering::Acquire));
+            assert_eq!(metrics.conversion_failures.load(Ordering::Relaxed), 0);
+            // Nothing queued goes stale, the next word may be converted, and the words before it
+            // still describe the text.
+            assert_eq!(metrics.input_epoch.load(Ordering::Acquire), epoch);
+            assert!(!processor.session.is_suppressed());
+            assert_eq!(processor.recent_languages, [Language::English]);
+        }
+
+        // An applied conversion ends the row.
+        pending_word(&mut processor, 5);
+        let applied = processor.pending_conversion.take().unwrap();
+        processor.finish_applied_conversion(applied, 5, target, EditStrategy::PhysicalReplay);
+        for _ in 1..LAYOUT_SWITCH_FAILURES_TO_PAUSE {
+            convert(&mut processor);
+            assert!(metrics.auto_enabled.load(Ordering::Acquire));
+        }
+
+        convert(&mut processor);
+        assert!(!metrics.auto_enabled.load(Ordering::Acquire));
+        assert!(metrics.safety_paused.load(Ordering::Acquire));
+        assert_eq!(metrics.conversion_failures.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            metrics.last_failure_reason.load(Ordering::Acquire),
+            ConversionFailureReason::LayoutSwitch as u8
+        );
+
+        // Switched on again, the count starts over.
+        metrics.auto_enabled.store(true, Ordering::Release);
+        metrics.safety_paused.store(false, Ordering::Release);
+        convert(&mut processor);
+        assert!(metrics.auto_enabled.load(Ordering::Acquire));
     }
 
     #[test]
