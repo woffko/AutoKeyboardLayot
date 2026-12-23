@@ -875,7 +875,7 @@ failure; `--list` and `--only` show and select steps.
 
 The CI workflow (`.github/workflows/checks.yml`) runs the same checks on Linux
 and Windows. On Linux it also checks dependency advisories with
-`cargo audit --deny warnings` (the four accepted notices are listed with their
+`cargo audit --deny warnings` (the nine accepted notices are listed with their
 reasons in `.cargo/audit.toml`) and dependency licenses and sources with
 `cargo deny check licenses bans sources` (policy in `deny.toml`). A new license
 type or a git dependency fails the check until someone decides on it.

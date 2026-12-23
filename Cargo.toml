@@ -51,10 +51,10 @@ name = "prepare_release_catalog"
 required-features = ["signing-tools"]
 
 [dependencies]
-zeroize = { version = "=1.9.1", optional = true }
+zeroize = { version = "=1.9.2", optional = true }
 ed25519-dalek = "=3.0.0"
 fst = "0.4.7"
-sha2 = "=0.11.1"
+sha2 = "=0.11.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 unicode-segmentation = "=1.13.3"
@@ -66,7 +66,7 @@ libc = "0.2"
 [dev-dependencies]
 flate2 = "1.1.2"
 tempfile = "3"
-unicode-script = "=0.5.8"
+unicode-script = "=0.5.9"
 
 [build-dependencies]
 flate2 = "1.1.2"

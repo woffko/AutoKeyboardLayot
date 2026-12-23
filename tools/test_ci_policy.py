@@ -74,6 +74,7 @@ ACCEPTED_ADVISORIES = {
     'RUSTSEC-2026-0371',  # zbus_names, same path
     'RUSTSEC-2026-0372',  # zvariant_derive, same path
     'RUSTSEC-2026-0441',  # pin-utils, build-time dependency of slint-build (spin_on)
+    'RUSTSEC-2026-0543',  # chrono, direct dependency of Slint's core
 }
 
 
