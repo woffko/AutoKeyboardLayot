@@ -79,6 +79,7 @@
     "general.single_letter_words": "Convertir automatiquement les mots d'une lettre (par exemple z → я)",
     "general.layout_model": "Modèle de disposition expérimental pour les mots EN/RU/ET absents des dictionnaires",
     "general.convert_on_enter": "Convertir aussi le mot avant Entrée (Entrée attend la fin de la conversion)",
+    "general.replace_unsaved_clipboard": "Coller le mot converti même si le presse-papiers ne peut pas être sauvegardé (son contenu est perdu)",
     "general.conversion_sound": "Jouer un son doux et discret lors de la conversion d'un mot",
     "general.offer_exclusion": "Proposer d’exclure un mot après l’annulation",
     "general.offer_dictionary": "Proposer d’ajouter un mot après une conversion forcée",

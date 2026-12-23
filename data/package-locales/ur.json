@@ -79,6 +79,7 @@
     "general.single_letter_words": "ایک حرف کے الفاظ خودکار طور پر تبدیل کریں (مثال z → я)",
     "general.layout_model": "لغات میں موجود نہ ہونے والے EN/RU/ET الفاظ کے لیے تجرباتی لے آؤٹ ماڈل",
     "general.convert_on_enter": "Enter سے پہلے بھی لفظ تبدیل کریں (تبدیلی مکمل ہونے تک Enter انتظار کرتا ہے)",
+    "general.replace_unsaved_clipboard": "کلپ بورڈ محفوظ نہ ہو سکے تب بھی تبدیل شدہ لفظ چسپاں کریں (اس میں جو تھا وہ ضائع ہو جائے گا)",
     "general.conversion_sound": "لفظ تبدیل ہونے پر ہلکی، نرم آواز چلائیں",
     "general.offer_exclusion": "واپس کرنے کے بعد لفظ کو مستثنیٰ کرنے کی تجویز دیں",
     "general.offer_dictionary": "جبری تبدیلی کے بعد لفظ شامل کرنے کی تجویز دیں",

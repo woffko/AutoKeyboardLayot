@@ -14,7 +14,22 @@ signing with the release key, and replacing a published release asset. Nothing i
 this repository, no script and no agent does either on its own. The commands
 below are what the owner runs; reading them authorizes nothing.
 
-## Last catalog: revision 9, 2026-11-03
+## Last catalog: revision 10, 2026-12-23
+
+A renewal of revision 9 with the owner's approval, following the steps below. Revision 9 had
+expired on 2026-11-24, so online language installation did not work until this one was published.
+
+| | |
+|---|---|
+| Candidate | `catalog-r10.unsigned.json`, SHA-256 `98f79e7a04a952f75ef06579358f1a88eaba57c889e2eed6d21d763d85ea5e09` |
+| Content | the 13 package records of revisions 8 and 9, unchanged; revision 10 |
+| Window | 21 days: `issued_at` 2026-12-23 09:44:26 UTC, `expires_at` 2027-01-13 09:44:26 UTC |
+| Signer | `sign-language-package.exe` built from `37d7636`, SHA-256 `bfabd9747c8e70d4554707a0ec9c94fff2dda1feabb44211a1d9fae89d0d731f` |
+| Published | `catalog.aklc`, SHA-256 `d0eb87f406d376a74cd12856f697597447453ea38455cb74fbcf8902f590fa15`, signed by `pkg-20260912-01`, in the release `v0.1.2` (the Latest release) |
+| Checked | offline (`verify_release_catalog`: 13 packages; `check_catalog_expiry`: 501 hours left; `check_catalog_candidate.py` against revision 9), then without credentials from the Latest URL: same bytes, and all 13 packages downloaded from their URLs match the catalog |
+| Replaced | revision 9, SHA-256 `e954faef8108ec8ddad5e29226f8cc2af93e2dd53e4eb8ce024ecbfdf90ea8a6` (valid until 2026-11-24 16:11:56 UTC) |
+
+## Renewal before it: revision 9, 2026-11-03
 
 A renewal of revision 8 with the owner's approval, following the steps below.
 
@@ -44,7 +59,7 @@ signed files were checked instead ([`release-0.1.2.md`](release-0.1.2.md)).
 | Checked | offline (`verify_release_catalog`: 13 packages; `check_catalog_expiry`: 502 hours left), then without credentials from the Latest URL: same bytes, and all 13 package URLs match the catalog |
 | Replaced | revision 7, SHA-256 `5556daaab37f4c6ca7a8fa177c58cfcc55bd579d043f46bf1e69f5d5bdf3508d` (in the release `lang-r5-20260919`, valid until 2026-11-01 15:19:48 UTC) |
 
-## Renewal before it: revision 7, 2026-10-11
+## Earlier renewal: revision 7, 2026-10-11
 
 Done with the owner's approval, following the steps below.
 
@@ -61,9 +76,9 @@ Done with the owner's approval, following the steps below.
 Revision 5, SHA-256 `b0e1d636bd7057e6bdb0393cf77d3f8d1cbf7d9ebffd478ea70d0c340c1ea503`, is kept as
 `tests/fixtures/mutation-seed-catalog.aklc`.
 
-**The next renewal is due before about 2026-11-14**, when the daily check starts to
-report fewer than 10 days — once its workflow is on `main` (see
-[When to renew](#when-to-renew)). Revision 10 is the next revision number.
+**The next renewal is due before about 2027-01-03**, when the daily check starts to
+report fewer than 10 days (see [When to renew](#when-to-renew)). Revision 11 is the next
+revision number.
 
 The window starts when the candidate is made, not when it is signed. Every day
 between the two shortens what the signed catalog is good for, so **make the

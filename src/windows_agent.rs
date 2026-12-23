@@ -24,7 +24,8 @@ use autokeyboardlayot::rate_limit::RateLimit;
 use autokeyboardlayot::tray_visual::{self, TrayVisual};
 use autokeyboardlayot::ui_guard::{
     ForegroundPrivilege, HookSilence, HookWatchdog, PointerMotion, SilentHook, TrayThrottle,
-    WatchdogAction, WatchdogFacts, captures_keyboard, retry_delay, silent_hook,
+    WatchdogAction, WatchdogFacts, captures_keyboard, retry_delay, sends_keyboard_elsewhere,
+    silent_hook,
 };
 use autokeyboardlayot::windows_input_profiles::KeyboardProfileCache;
 use ui_localization::{tr, tr_format};
@@ -60,8 +61,9 @@ use windows::{
                 TYMED_GDI, TYMED_HGLOBAL, TYMED_MFPICT,
             },
             DataExchange::{
-                CloseClipboard, EmptyClipboard, GetClipboardOwner, GetClipboardSequenceNumber,
-                GetOpenClipboardWindow, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+                CloseClipboard, EmptyClipboard, GetClipboardFormatNameW, GetClipboardOwner,
+                GetClipboardSequenceNumber, GetOpenClipboardWindow, OpenClipboard,
+                RegisterClipboardFormatW, SetClipboardData,
             },
             LibraryLoader::GetModuleHandleW,
             Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
@@ -260,6 +262,9 @@ const CLIPBOARD_AUTOMATIC_INSTALL_TIMEOUT_MS: u64 = 200;
 const VK_V_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0x56);
 const LAYOUT_SWITCH_TIMEOUT_MS: u64 = 250;
 const LAYOUT_STABLE_MS: u64 = 50;
+/// How many automatic conversions in a row may fail to switch the layout before automatic
+/// conversion pauses. Such a conversion changed no text, so one alone only costs its word.
+const LAYOUT_SWITCH_FAILURES_TO_PAUSE: u32 = 3;
 const REPLAY_COMMIT_MS: u64 = 50;
 const CORRECTION_GATE_MAX_HOLD_MS: u64 = 1_200;
 /// The desktop acceptance ends a gate early on the UI thread, while the worker still counts on all
@@ -316,6 +321,7 @@ const PRIVACY_PASSWORD: u8 = 1;
 const PRIVACY_EXCLUDED: u8 = 2;
 const PRIVACY_UNAVAILABLE: u8 = 3;
 const PRIVACY_ELEVATED: u8 = 4;
+const PRIVACY_REMOTE: u8 = 5;
 const BACKEND_OBSERVE_ONLY: u8 = 0;
 const BACKEND_PROTECTED_PASTE: u8 = 1;
 const BACKEND_PHYSICAL_REPLAY: u8 = 2;
@@ -1053,8 +1059,11 @@ enum TextEditAttempt {
     /// Input reached the field but the edit did not complete, for this reason.
     Failed(ConversionFailureReason),
     /// The edit did not go ahead and the agent's selection of the word could not be shown gone:
-    /// keys typed now would replace the word.
-    SelectionLeft,
+    /// keys typed now would replace the word. `pasted` when the Ctrl+V, or part of it, was sent:
+    /// the replacement may still land. Without it the text is as it was, only selected.
+    SelectionLeft {
+        pasted: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1207,34 +1216,95 @@ impl MaterializedClipboardEntry {
     }
 }
 
-fn materialize_current_clipboard() -> Option<Vec<MaterializedClipboardEntry>> {
-    let source = unsafe { OleGetClipboard().ok()? };
-    let enumerator = unsafe { source.EnumFormatEtc(DATADIR_GET.0 as u32).ok()? };
+/// A clipboard format as the log names it: the number of a standard format, the name of a
+/// registered one (`HTML Format`), never the data.
+fn clipboard_format_label(format: u32) -> String {
+    let mut name = [0u16; 64];
+    let length = if format >= 0xC000 {
+        unsafe { GetClipboardFormatNameW(format, &mut name) }.max(0) as usize
+    } else {
+        0
+    };
+    if length == 0 {
+        return format!("cf{format}");
+    }
+    String::from_utf16_lossy(&name[..length.min(name.len())])
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect()
+}
+
+/// Milliseconds since `start`, for the log.
+fn elapsed_millis(start: Instant) -> u32 {
+    u32::try_from(start.elapsed().as_millis()).unwrap_or(u32::MAX)
+}
+
+/// Copies every format of the current clipboard, and notes in `steps` how long each step took:
+/// a step that fails or takes long shows where a copy got stuck.
+fn materialize_current_clipboard(
+    steps: &mut SnapshotSteps,
+) -> Option<Vec<MaterializedClipboardEntry>> {
+    *steps = SnapshotSteps::default();
+    let getting = Instant::now();
+    let source = unsafe { OleGetClipboard() };
+    steps.get_ms = elapsed_millis(getting);
+    let source = source
+        .map_err(|error| steps.stopped = Some((SnapshotStop::Get, error.code().0)))
+        .ok()?;
+    let listing = Instant::now();
+    let enumerator = unsafe { source.EnumFormatEtc(DATADIR_GET.0 as u32) };
+    steps.enum_ms = elapsed_millis(listing);
+    let enumerator = enumerator
+        .map_err(|error| steps.stopped = Some((SnapshotStop::List, error.code().0)))
+        .ok()?;
     let mut entries = Vec::new();
     loop {
         let mut format = FORMATETC::default();
         let mut fetched = 0u32;
+        let listing = Instant::now();
         let result =
             unsafe { enumerator.Next(core::slice::from_mut(&mut format), Some(&mut fetched)) };
+        steps.enum_ms = steps.enum_ms.saturating_add(elapsed_millis(listing));
         if result == HRESULT(1) {
             break;
         }
         if result.is_err() || fetched != 1 {
+            steps.stopped = Some((SnapshotStop::Next, result.0));
             return None;
         }
         if !format.ptd.is_null() {
             unsafe {
                 CoTaskMemFree(Some(format.ptd.cast()));
             }
+            steps.stopped = Some((SnapshotStop::Device, 0));
             return None;
         }
         format.tymed = clipboard_tymed_for_format(format.cfFormat);
-        let medium = unsafe { source.GetData(&format).ok()? };
+        let reading = Instant::now();
+        steps.formats += 1;
+        let read = unsafe { source.GetData(&format) };
+        let took = elapsed_millis(reading);
+        steps.read_ms = steps.read_ms.saturating_add(took);
+        if took >= steps.slowest_ms {
+            steps.slowest_ms = took;
+            steps.slowest_format = u32::from(format.cfFormat);
+        }
+        let medium = read
+            .map_err(|error| steps.stopped = Some((SnapshotStop::Read, error.code().0)))
+            .ok()?;
         if medium.tymed != format.tymed || stgmedium_has_custom_releaser(&medium) {
             let mut medium = medium;
             unsafe {
                 ReleaseStgMedium(&mut medium);
             }
+            steps.stopped = Some((SnapshotStop::Medium, 0));
             return None;
         }
         format.tymed = medium.tymed;
@@ -1287,7 +1357,13 @@ enum BrokerWait {
 
 #[derive(Debug, Clone, Copy)]
 enum ClipboardBrokerResponse {
-    Installed { sequence: u32, owner: usize },
+    /// `saved`: the user's clipboard was copied first. Without a copy (see
+    /// `ClipboardBrokers::replace_unsaved`) it is emptied instead of put back.
+    Installed {
+        sequence: u32,
+        owner: usize,
+        saved: bool,
+    },
     Finished(bool),
     Failed(BrokerRefusal),
 }
@@ -1327,6 +1403,58 @@ struct BrokerRefusal {
     reason: BrokerFailure,
     attempts: u32,
     holder: u32,
+}
+
+/// The steps of one copy of the user's clipboard, for the log and never its content: getting the
+/// clipboard's data object, listing its formats, reading them, how many there were, the slowest
+/// format with its time, and the step a copy that failed stopped at with the system's error.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SnapshotSteps {
+    get_ms: u32,
+    enum_ms: u32,
+    read_ms: u32,
+    formats: u32,
+    slowest_format: u32,
+    slowest_ms: u32,
+    stopped: Option<(SnapshotStop, i32)>,
+}
+
+/// The step at which a copy of the user's clipboard failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotStop {
+    /// `OleGetClipboard`.
+    Get,
+    /// `EnumFormatEtc`.
+    List,
+    /// The format enumerator's `Next`.
+    Next,
+    /// A format for a target device, which the copy does not keep.
+    Device,
+    /// `GetData` of a format.
+    Read,
+    /// A format's data came in another medium than asked, or with its own releaser.
+    Medium,
+}
+
+/// How long a broker's last copy of the user's clipboard and its last installation took, and all
+/// its attempts together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct BrokerTimings {
+    snapshot_ms: u32,
+    install_ms: u32,
+    attempts_ms: u32,
+    steps: SnapshotSteps,
+}
+
+/// A broker that is over, as the worker logs it: how it ended, its own refusal (also one the
+/// worker no longer waited for), and how long its steps took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BrokerReport {
+    end: BrokerEnd,
+    refusal: Option<BrokerRefusal>,
+    timings: BrokerTimings,
+    /// The replacement went on a clipboard that was not copied (already reported).
+    unsaved: bool,
 }
 
 /// How a clipboard broker ended; logged for a broker the worker stopped waiting for.
@@ -1369,6 +1497,14 @@ struct BrokerShared {
     cancelled: AtomicBool,
     /// How the broker ended (`BrokerEnd`).
     end: AtomicU8,
+    /// The broker's own refusal: a worker that stopped waiting no longer receives it.
+    refusal: Mutex<Option<BrokerRefusal>>,
+    timings: Mutex<BrokerTimings>,
+    /// The owner's setting `replace_unsaved_clipboard` when the broker started.
+    replace_unsaved: AtomicBool,
+    /// The replacement went on a clipboard that was not copied: its loss is counted once, when it
+    /// is installed.
+    unsaved: AtomicBool,
 }
 
 impl BrokerShared {
@@ -1379,6 +1515,34 @@ impl BrokerShared {
     fn end(&self) -> BrokerEnd {
         BrokerEnd::from_code(self.end.load(Ordering::Acquire))
     }
+
+    fn refuse(&self, refusal: BrokerRefusal) {
+        *self
+            .refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(refusal);
+    }
+
+    fn refusal(&self) -> Option<BrokerRefusal> {
+        *self
+            .refusal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn note_timings(&self, timings: BrokerTimings) {
+        *self
+            .timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = timings;
+    }
+
+    fn timings(&self) -> BrokerTimings {
+        *self
+            .timings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 /// Clipboard brokers the worker stopped waiting for: an installation or a restore that took too
@@ -1387,9 +1551,16 @@ impl BrokerShared {
 #[derive(Default)]
 struct ClipboardBrokers {
     lingering: RefCell<Vec<(JoinHandle<()>, Arc<BrokerShared>)>>,
+    /// The owner's setting `replace_unsaved_clipboard`: a clipboard that cannot be copied is
+    /// replaced anyway and emptied after the paste.
+    replace_unsaved: Cell<bool>,
 }
 
 impl ClipboardBrokers {
+    fn set_replace_unsaved(&self, replace: bool) {
+        self.replace_unsaved.set(replace);
+    }
+
     fn busy(&self) -> bool {
         self.lingering
             .borrow()
@@ -1401,8 +1572,18 @@ impl ClipboardBrokers {
         self.lingering.borrow_mut().push((worker, shared));
     }
 
-    /// Joins the brokers that are over and says how each one ended.
+    /// Joins the brokers that are over and says how each one ended. The worker logs whole reports
+    /// (`reap_reports`); tests look at the ends.
+    #[cfg(test)]
     fn reap(&self) -> Vec<BrokerEnd> {
+        self.reap_reports()
+            .into_iter()
+            .map(|report| report.end)
+            .collect()
+    }
+
+    /// Joins the brokers that are over and reports each one.
+    fn reap_reports(&self) -> Vec<BrokerReport> {
         let mut lingering = self.lingering.borrow_mut();
         let mut ended = Vec::new();
         let mut index = 0;
@@ -1410,7 +1591,12 @@ impl ClipboardBrokers {
             if lingering[index].0.is_finished() {
                 let (worker, shared) = lingering.swap_remove(index);
                 let _ = worker.join();
-                ended.push(shared.end());
+                ended.push(BrokerReport {
+                    end: shared.end(),
+                    refusal: shared.refusal(),
+                    timings: shared.timings(),
+                    unsaved: shared.unsaved.load(Ordering::Acquire),
+                });
             } else {
                 index += 1;
             }
@@ -1464,6 +1650,12 @@ trait ClipboardSystem {
     fn read_by(&self, process: u32, submitted_at: Instant) -> bool;
     /// The process holding the clipboard open with a window, 0 when none does.
     fn holder(&self) -> u32;
+    /// The steps of the last copy (`snapshot`).
+    fn snapshot_steps(&self) -> SnapshotSteps {
+        SnapshotSteps::default()
+    }
+    /// A copy of an empty clipboard: restoring it empties the clipboard.
+    fn empty_snapshot(&self) -> Self::Snapshot;
 }
 
 /// The broker's work: copy the user's clipboard, put the replacement there, report it, and on
@@ -1478,28 +1670,62 @@ fn run_clipboard_broker<S: ClipboardSystem>(
     responses: &SyncSender<ClipboardBrokerResponse>,
 ) {
     let mut attempts = 1;
+    let started = Instant::now();
+    let mut saved = true;
     let (mut snapshot, sequence) = loop {
         let before = system.sequence();
-        let reason = match system.snapshot() {
-            None => BrokerFailure::Snapshot,
-            Some(mut snapshot) => match system.install(text, before, &shared.cancelled) {
-                InstallOutcome::Installed { sequence } => break (snapshot, sequence),
-                InstallOutcome::Untouched(reason) => reason,
-                InstallOutcome::Emptied { sequence } => {
-                    let end = if system.restore(Some(sequence), &mut snapshot) {
-                        BrokerEnd::Restored
-                    } else {
-                        BrokerEnd::NotRestored
-                    };
-                    shared.finish(end);
-                    let _ = responses.send(ClipboardBrokerResponse::Failed(BrokerRefusal {
-                        reason: BrokerFailure::Emptied,
-                        attempts,
-                        holder: 0,
-                    }));
-                    return;
+        let copying = Instant::now();
+        let mut copy = system.snapshot();
+        // The owner's setting: a clipboard whose copy failed at every attempt is replaced anyway,
+        // and emptied when the paste is over. What it held is lost; the worker reports that.
+        if copy.is_none()
+            && attempts >= CLIPBOARD_INSTALL_ATTEMPTS
+            && shared.replace_unsaved.load(Ordering::Acquire)
+        {
+            copy = Some(system.empty_snapshot());
+            saved = false;
+        }
+        let mut timings = BrokerTimings {
+            snapshot_ms: elapsed_millis(copying),
+            install_ms: 0,
+            attempts_ms: elapsed_millis(started),
+            steps: system.snapshot_steps(),
+        };
+        let reason = match copy {
+            None => {
+                shared.note_timings(timings);
+                BrokerFailure::Snapshot
+            }
+            Some(mut snapshot) => {
+                let installing = Instant::now();
+                let outcome = system.install(text, before, &shared.cancelled);
+                timings.install_ms = elapsed_millis(installing);
+                timings.attempts_ms = elapsed_millis(started);
+                shared.note_timings(timings);
+                match outcome {
+                    InstallOutcome::Installed { sequence } => {
+                        shared.unsaved.store(!saved, Ordering::Release);
+                        break (snapshot, sequence);
+                    }
+                    InstallOutcome::Untouched(reason) => reason,
+                    InstallOutcome::Emptied { sequence } => {
+                        let end = if system.restore(Some(sequence), &mut snapshot) {
+                            BrokerEnd::Restored
+                        } else {
+                            BrokerEnd::NotRestored
+                        };
+                        shared.finish(end);
+                        let refusal = BrokerRefusal {
+                            reason: BrokerFailure::Emptied,
+                            attempts,
+                            holder: 0,
+                        };
+                        shared.refuse(refusal);
+                        let _ = responses.send(ClipboardBrokerResponse::Failed(refusal));
+                        return;
+                    }
                 }
-            },
+            }
         };
         // Clipboard listeners open the clipboard after every change, for some milliseconds each.
         if reason.is_transient()
@@ -1511,17 +1737,20 @@ fn run_clipboard_broker<S: ClipboardSystem>(
             continue;
         }
         shared.finish(BrokerEnd::Untouched);
-        let _ = responses.send(ClipboardBrokerResponse::Failed(BrokerRefusal {
+        let refusal = BrokerRefusal {
             reason,
             attempts,
             holder: system.holder(),
-        }));
+        };
+        shared.refuse(refusal);
+        let _ = responses.send(ClipboardBrokerResponse::Failed(refusal));
         return;
     };
     // A worker that stopped waiting has already sent its command; it is read below.
     let _ = responses.send(ClipboardBrokerResponse::Installed {
         sequence,
         owner: system.owner(),
+        saved,
     });
     let mut waited = system.wait(Some(commands), None);
     let end = loop {
@@ -1630,11 +1859,13 @@ where
     thread::spawn(move || {
         let Some(mut system) = make() else {
             shared.finish(BrokerEnd::Untouched);
-            let _ = responses.send(ClipboardBrokerResponse::Failed(BrokerRefusal {
+            let refusal = BrokerRefusal {
                 reason: BrokerFailure::Setup,
                 attempts: 1,
                 holder: 0,
-            }));
+            };
+            shared.refuse(refusal);
+            let _ = responses.send(ClipboardBrokerResponse::Failed(refusal));
             return;
         };
         run_clipboard_broker(&mut system, &text, &shared, &commands, &responses);
@@ -1675,6 +1906,8 @@ struct ProtectedClipboard<'a> {
     submitted_at: Option<Instant>,
     /// The last command was not answered in time: the broker finishes on its own.
     lingering: bool,
+    /// The user's clipboard was copied before the replacement went there.
+    saved: bool,
 }
 
 impl<'a> ProtectedClipboard<'a> {
@@ -1717,6 +1950,9 @@ impl<'a> ProtectedClipboard<'a> {
         let (command_sender, command_receiver) = sync_channel(1);
         let (response_sender, response_receiver) = sync_channel(1);
         let shared = Arc::new(BrokerShared::default());
+        shared
+            .replace_unsaved
+            .store(brokers.replace_unsaved.get(), Ordering::Release);
         let worker = spawn_clipboard_broker(
             text.to_owned(),
             make,
@@ -1725,7 +1961,11 @@ impl<'a> ProtectedClipboard<'a> {
             response_sender,
         );
         match response_receiver.recv_timeout(install_timeout) {
-            Ok(ClipboardBrokerResponse::Installed { sequence, owner }) => Ok(Self {
+            Ok(ClipboardBrokerResponse::Installed {
+                sequence,
+                owner,
+                saved,
+            }) => Ok(Self {
                 owner,
                 temporary_sequence: sequence,
                 target_process: target.0,
@@ -1739,6 +1979,7 @@ impl<'a> ProtectedClipboard<'a> {
                 active: true,
                 submitted_at: None,
                 lingering: false,
+                saved,
             }),
             answer => {
                 shared.cancelled.store(true, Ordering::Release);
@@ -1754,6 +1995,17 @@ impl<'a> ProtectedClipboard<'a> {
 
     fn is_current(&self) -> bool {
         self.active && (self.probe)() == (self.temporary_sequence, self.owner)
+    }
+
+    /// How long the broker's copy of the user's clipboard and its installation took.
+    fn timings(&self) -> BrokerTimings {
+        self.shared.timings()
+    }
+
+    /// Whether the user's clipboard was copied before the replacement went there; without a copy
+    /// it is emptied after the paste.
+    fn saved(&self) -> bool {
+        self.saved
     }
 
     /// The Ctrl+V is about to be sent: from now on the replacement stays until the paste was
@@ -2003,6 +2255,7 @@ impl Drop for ClipboardBrokerWindow {
 /// window owns the clipboard while the replacement is on it.
 struct SystemClipboard {
     owner: ClipboardBrokerWindow,
+    steps: SnapshotSteps,
 }
 
 impl SystemClipboard {
@@ -2016,7 +2269,10 @@ impl SystemClipboard {
             }
             return None;
         };
-        Some(Self { owner })
+        Some(Self {
+            owner,
+            steps: SnapshotSteps::default(),
+        })
     }
 }
 
@@ -2044,7 +2300,7 @@ impl ClipboardSystem for SystemClipboard {
     }
 
     fn snapshot(&mut self) -> Option<Self::Snapshot> {
-        materialize_current_clipboard()
+        materialize_current_clipboard(&mut self.steps)
     }
 
     fn install(&mut self, text: &str, expected: u32, cancelled: &AtomicBool) -> InstallOutcome {
@@ -2085,6 +2341,14 @@ impl ClipboardSystem for SystemClipboard {
             }
         }
         process
+    }
+
+    fn snapshot_steps(&self) -> SnapshotSteps {
+        self.steps
+    }
+
+    fn empty_snapshot(&self) -> Self::Snapshot {
+        Vec::new()
     }
 }
 
@@ -2285,7 +2549,8 @@ enum ConversionFailureReason {
     ClipboardEdit = 7,
     InternalFault = 8,
     SelectionLeft = 9,
-    /// The replacement was pasted, but the keyboard layout did not switch after it.
+    /// The keyboard layout did not switch: after a paste that replaced the word, or for
+    /// `LAYOUT_SWITCH_FAILURES_TO_PAUSE` automatic physical replays in a row, which changed no text.
     LayoutSwitch = 10,
 }
 
@@ -7976,6 +8241,8 @@ struct InputProcessor {
     // The cancelled gate token at the time an automatic edit last failed (0 when none). An edit
     // that failed because of a gate abort forbids resuming after that abort (policy D1).
     failed_edit_gate_token: u64,
+    // Automatic conversions in a row whose layout did not switch, so that no text was sent.
+    layout_switch_failures: u32,
     // The configuration revision being applied; a contained panic rejects exactly this one.
     applying_configuration: Option<u64>,
 }
@@ -8151,6 +8418,7 @@ impl InputProcessor {
             sound_player: None,
             recovered_mid_word: false,
             failed_edit_gate_token: 0,
+            layout_switch_failures: 0,
             applying_configuration: None,
         }
     }
@@ -8275,6 +8543,8 @@ impl InputProcessor {
         install_timeout: Duration,
         target_process: u32,
     ) -> core::result::Result<ProtectedClipboard<'_>, ClipboardBeginFailure> {
+        self.clipboard_brokers
+            .set_replace_unsaved(self.settings.replace_unsaved_clipboard);
         #[cfg(test)]
         if let Some(seam) = &self.paste_seam {
             return seam.borrow_mut().begin(
@@ -8495,9 +8765,22 @@ impl InputProcessor {
     /// it did not put back (a deferred paste whose target never read the replacement, a restore or
     /// an installation that took too long and failed).
     fn log_finished_clipboard_brokers(&self) {
-        for end in self.clipboard_brokers.reap() {
-            self.diagnostic("paste", format!("phase=broker_end result={end:?}"));
-            if matches!(end, BrokerEnd::NotRestored | BrokerEnd::Unread) {
+        for report in self.clipboard_brokers.reap_reports() {
+            // The broker's own refusal, which a worker that stopped waiting did not receive.
+            let refusal = report
+                .refusal
+                .map(|refusal| format!(" {}", self.broker_refusal_text(refusal)))
+                .unwrap_or_default();
+            self.diagnostic(
+                "paste",
+                format!(
+                    "phase=broker_end result={:?}{refusal} {}",
+                    report.end,
+                    Self::broker_timings_text(report.timings)
+                ),
+            );
+            // A clipboard that was not copied was reported when the replacement went there.
+            if matches!(report.end, BrokerEnd::NotRestored | BrokerEnd::Unread) && !report.unsaved {
                 self.count_clipboard_not_restored();
             }
         }
@@ -10768,6 +11051,12 @@ impl InputProcessor {
             (Some(path), _, _) if self.exclusion_policy.is_excluded(&path) => {
                 Some(PrivacyBlockReason::ExcludedProcess)
             }
+            // A remote-control client sends the keys to another computer, and its own hook takes
+            // them: a gate armed there would only be broken by that hook and pause automatic
+            // conversion.
+            (Some(path), _, _) if sends_keyboard_elsewhere(&path) => {
+                Some(PrivacyBlockReason::RemoteInput)
+            }
             (Some(_), Some(target), Some(current)) if target > current => {
                 Some(PrivacyBlockReason::ElevatedProcess)
             }
@@ -11082,6 +11371,7 @@ impl InputProcessor {
                     attempt,
                     boundary_sequence,
                     PasteRoute::Backend,
+                    paste_patience(pending.forced),
                 ) else {
                     return;
                 };
@@ -11139,6 +11429,7 @@ impl InputProcessor {
                             attempt,
                             boundary_sequence,
                             PasteRoute::CapabilityProbe,
+                            paste_patience(pending.forced),
                         ) else {
                             return;
                         };
@@ -11200,6 +11491,7 @@ impl InputProcessor {
             pending.transaction.target_language,
         );
         self.commit_confirmed_layout(target_layout.0 as usize);
+        self.layout_switch_failures = 0;
         self.session.clear();
         self.renew_recent_privacy_ok(pending.foreground);
         if let Some(delimiter) = pending.transaction.delimiter {
@@ -11282,7 +11574,11 @@ impl InputProcessor {
                 self.record_manual_edit_failure("layout-switch");
                 return None;
             }
-            ReplayAttempt::Failed | ReplayAttempt::LayoutSwitchFailed => {
+            ReplayAttempt::LayoutSwitchFailed => {
+                self.record_automatic_switch_failure();
+                return None;
+            }
+            ReplayAttempt::Failed => {
                 self.record_conversion_failure(ConversionFailureReason::PhysicalEdit);
                 return None;
             }
@@ -11555,7 +11851,12 @@ impl InputProcessor {
                     PastePatience::Manual,
                 );
                 if self
-                    .apply_paste_attempt_result(attempt, pause_sequence, PasteRoute::Backend)
+                    .apply_paste_attempt_result(
+                        attempt,
+                        pause_sequence,
+                        PasteRoute::Backend,
+                        PastePatience::Manual,
+                    )
                     .is_none()
                 {
                     return;
@@ -11694,7 +11995,7 @@ impl InputProcessor {
         self.diagnostic("paste", format!("sequence={input_sequence} phase=selection result={selection:?} elapsed_ms={} report={}",
             started.elapsed().as_millis(), format_text_barrier_report(self.privacy_guard.last_barrier_report())));
         if cleanup == Some(SelectionCleanup::Unverified) {
-            return TextEditAttempt::SelectionLeft;
+            return TextEditAttempt::SelectionLeft { pasted: false };
         }
         match selection {
             TextBarrierStatus::Match => {}
@@ -11728,7 +12029,13 @@ impl InputProcessor {
                 }
             };
         let clipboard_current = clipboard.is_current();
-        self.diagnostic("paste", format!("sequence={input_sequence} phase=clipboard_prepare result=ready current={clipboard_current} elapsed_ms={}", started.elapsed().as_millis()));
+        let saved = clipboard.saved();
+        self.diagnostic("paste", format!("sequence={input_sequence} phase=clipboard_prepare result=ready current={clipboard_current} saved={saved} elapsed_ms={} {}", started.elapsed().as_millis(), Self::broker_timings_text(clipboard.timings())));
+        if !saved {
+            // The user's clipboard could not be copied and is gone with this paste (the owner's
+            // setting `replace_unsaved_clipboard`): the tray says so, once.
+            self.count_clipboard_not_restored();
+        }
         let submit_fits = budget.allows_submit(Instant::now());
         if !clipboard_current
             || !submit_fits
@@ -11737,7 +12044,7 @@ impl InputProcessor {
             // Nothing was sent yet, so putting the user's clipboard back cannot reach the field.
             let restored = clipboard.restore();
             self.diagnostic("paste", format!("sequence={input_sequence} phase=before_submit result=cancelled restored={restored} budget_ok={submit_fits}"));
-            if !restored && !clipboard.restore_pending() {
+            if !restored && !clipboard.restore_pending() && saved {
                 self.count_clipboard_not_restored();
             }
             return self.abandon_selection(foreground, input_sequence, TextEditAttempt::Cancelled);
@@ -11820,7 +12127,7 @@ impl InputProcessor {
                 Duration::from_millis(PASTE_AFTER_LATE_COMMIT_MS),
             ));
             self.diagnostic("paste", format!("sequence={input_sequence} phase=clipboard_restore result={clipboard_restored} owned_before={owned_before_restore} elapsed_ms={}", started.elapsed().as_millis()));
-            if !clipboard_restored && !clipboard.restore_pending() {
+            if !clipboard_restored && !clipboard.restore_pending() && saved {
                 self.count_clipboard_not_restored();
             }
         }
@@ -11861,16 +12168,30 @@ impl InputProcessor {
         )
     }
 
-    /// A failed installation as the log shows it: the broker's reason, its attempts and the
-    /// program that held the clipboard open then. An excluded program is not named.
-    fn clipboard_failure_text(&self, failure: ClipboardBeginFailure) -> String {
-        let refusal = match failure {
-            ClipboardBeginFailure::Busy => return "Busy".to_owned(),
-            ClipboardBeginFailure::NotInstalled(None) => {
-                return "NotInstalled reason=timeout".to_owned();
-            }
-            ClipboardBeginFailure::NotInstalled(Some(refusal)) => refusal,
-        };
+    /// How long a broker's steps took, as the log shows them.
+    fn broker_timings_text(timings: BrokerTimings) -> String {
+        let steps = timings.steps;
+        let mut text = format!(
+            "snapshot_ms={} install_ms={} attempts_ms={} get_ms={} enum_ms={} read_ms={} formats={} slowest_format={} slowest_ms={}",
+            timings.snapshot_ms,
+            timings.install_ms,
+            timings.attempts_ms,
+            steps.get_ms,
+            steps.enum_ms,
+            steps.read_ms,
+            steps.formats,
+            clipboard_format_label(steps.slowest_format),
+            steps.slowest_ms
+        );
+        if let Some((step, error)) = steps.stopped {
+            text.push_str(&format!(" stopped={step:?} error={:#010x}", error as u32));
+        }
+        text
+    }
+
+    /// A broker's refusal as the log shows it: its reason, its attempts and the program that held
+    /// the clipboard open then. An excluded program is not named.
+    fn broker_refusal_text(&self, refusal: BrokerRefusal) -> String {
         let holder = match refusal.holder {
             0 => "none".to_owned(),
             process => match self.process_facts(process).0 {
@@ -11884,9 +12205,22 @@ impl InputProcessor {
             },
         };
         format!(
-            "NotInstalled reason={:?} attempts={} holder={holder}",
+            "reason={:?} attempts={} holder={holder}",
             refusal.reason, refusal.attempts
         )
+    }
+
+    /// A failed installation as the log shows it: the broker's reason, its attempts and the
+    /// program that held the clipboard open then. An excluded program is not named.
+    fn clipboard_failure_text(&self, failure: ClipboardBeginFailure) -> String {
+        let refusal = match failure {
+            ClipboardBeginFailure::Busy => return "Busy".to_owned(),
+            ClipboardBeginFailure::NotInstalled(None) => {
+                return "NotInstalled reason=timeout".to_owned();
+            }
+            ClipboardBeginFailure::NotInstalled(Some(refusal)) => refusal,
+        };
+        format!("NotInstalled {}", self.broker_refusal_text(refusal))
     }
 
     /// A paste step the gate's remaining time does not cover: the paste stops before it.
@@ -11907,19 +12241,23 @@ impl InputProcessor {
     /// `outcome` when the field shows it gone, and as `SelectionLeft` when it cannot be shown
     /// gone. Once the user acted (new input, a click, another field), what is selected may be
     /// theirs and is left alone; it may still be the agent's selection, so the attempt ends as
-    /// `SelectionLeft` too, which keeps the held keys from being typed over it.
+    /// `SelectionLeft` too, which keeps the held keys from being typed over it. A failed
+    /// `outcome` is one whose Ctrl+V was sent, and the `SelectionLeft` says so.
     fn abandon_selection(
         &self,
         foreground: ForegroundContext,
         input_sequence: u64,
         outcome: TextEditAttempt,
     ) -> TextEditAttempt {
+        let left = TextEditAttempt::SelectionLeft {
+            pasted: matches!(outcome, TextEditAttempt::Failed(_)),
+        };
         if !self.edit_guard_is_current(foreground, input_sequence) {
             self.diagnostic(
                 "paste",
                 format!("sequence={input_sequence} phase=cleanup result=skipped reason=input-or-focus-changed"),
             );
-            return TextEditAttempt::SelectionLeft;
+            return left;
         }
         let cleanup = self.paste_collapse(foreground.process_id);
         self.diagnostic(
@@ -11928,7 +12266,7 @@ impl InputProcessor {
         );
         match cleanup {
             SelectionCleanup::Collapsed => outcome,
-            SelectionCleanup::Unverified => TextEditAttempt::SelectionLeft,
+            SelectionCleanup::Unverified => left,
         }
     }
 
@@ -11943,6 +12281,7 @@ impl InputProcessor {
         attempt: TextEditAttempt,
         sequence: u64,
         route: PasteRoute,
+        patience: PastePatience,
     ) -> Option<EditStrategy> {
         if route == PasteRoute::CapabilityProbe {
             let status = match attempt {
@@ -11951,7 +12290,7 @@ impl InputProcessor {
                 }
                 TextEditAttempt::Cancelled => Some(BACKEND_SELECTION_MISMATCH),
                 TextEditAttempt::Unsupported => Some(BACKEND_SELECTION_UNSUPPORTED),
-                TextEditAttempt::Failed(_) | TextEditAttempt::SelectionLeft => None,
+                TextEditAttempt::Failed(_) | TextEditAttempt::SelectionLeft { .. } => None,
             };
             if let Some(status) = status {
                 self.metrics.backend_status.store(status, Ordering::Release);
@@ -11982,7 +12321,7 @@ impl InputProcessor {
                 self.record_conversion_failure(reason);
                 None
             }
-            TextEditAttempt::SelectionLeft => {
+            TextEditAttempt::SelectionLeft { pasted } => {
                 // The field may still show the word selected: the keys the gate holds would type
                 // over it, so they are kept for recovery instead of being replayed, and come back
                 // only when the user asks for them, or after the word is unselected when an Enter
@@ -11991,7 +12330,13 @@ impl InputProcessor {
                 self.metrics
                     .selection_left_token
                     .store(sequence, Ordering::Release);
-                self.record_conversion_failure(ConversionFailureReason::SelectionLeft);
+                if patience == PastePatience::Manual && !pasted {
+                    // A Pause that never sent its paste left the text as it was, and the user
+                    // sees the word: automatic conversion stays on (the owner's decision, CLIP1).
+                    self.record_manual_edit_failure("selection-left");
+                } else {
+                    self.record_conversion_failure(ConversionFailureReason::SelectionLeft);
+                }
                 None
             }
         }
@@ -12333,10 +12678,10 @@ impl InputProcessor {
         self.metrics.observed_input_sequence.load(Ordering::Acquire) == expected
     }
 
-    /// A Pause conversion or undo failed before any text input was sent. The
-    /// user is watching and can press Pause again; unlike an automatic edit
-    /// failure, this says nothing about text integrity, so automatic
-    /// conversion stays enabled.
+    /// A Pause conversion or undo failed before its text was sent: the layout did not switch, or
+    /// the paste was never sent (the word may still be selected). The user is watching and can
+    /// press Pause again; unlike an automatic edit failure, this says nothing about text
+    /// integrity, so automatic conversion stays enabled.
     fn record_manual_edit_failure(&mut self, reason: &str) {
         self.diagnostic(
             "conversion",
@@ -12345,6 +12690,28 @@ impl InputProcessor {
         self.invalidate_conversion_state();
         self.suppress_session("manual-failure");
         self.layout_switch_in_flight = None;
+    }
+
+    /// The layout did not switch for an automatic physical replay (a busy program can take longer
+    /// than `LAYOUT_SWITCH_TIMEOUT_MS`), so nothing was erased or typed. The word stays as typed
+    /// and automatic conversion stays on; only `LAYOUT_SWITCH_FAILURES_TO_PAUSE` in a row pause it.
+    /// The word was given up before the edit, so the next one starts clean. A switch that comes
+    /// late is handled like one the user made.
+    fn record_automatic_switch_failure(&mut self) {
+        self.layout_switch_failures += 1;
+        let pauses = self.layout_switch_failures >= LAYOUT_SWITCH_FAILURES_TO_PAUSE;
+        self.diagnostic(
+            "conversion",
+            format!(
+                "result=failed reason=layout-switch manual=false edit=none automatic={} in_a_row={}",
+                if pauses { "paused" } else { "kept" },
+                self.layout_switch_failures
+            ),
+        );
+        if pauses {
+            self.layout_switch_failures = 0;
+            self.record_conversion_failure(ConversionFailureReason::LayoutSwitch);
+        }
     }
 
     fn record_conversion_failure(&mut self, reason: ConversionFailureReason) {
@@ -13752,6 +14119,7 @@ const fn privacy_reason_code(reason: Option<PrivacyBlockReason>) -> u8 {
         Some(PrivacyBlockReason::PasswordField) => PRIVACY_PASSWORD,
         Some(PrivacyBlockReason::ExcludedProcess) => PRIVACY_EXCLUDED,
         Some(PrivacyBlockReason::ElevatedProcess) => PRIVACY_ELEVATED,
+        Some(PrivacyBlockReason::RemoteInput) => PRIVACY_REMOTE,
         Some(
             PrivacyBlockReason::InspectionUnavailable
             | PrivacyBlockReason::FieldInspectionUnavailable,
@@ -13767,6 +14135,7 @@ const fn privacy_reason_from_code(code: u8) -> Option<PrivacyBlockReason> {
         PRIVACY_PASSWORD => Some(PrivacyBlockReason::PasswordField),
         PRIVACY_EXCLUDED => Some(PrivacyBlockReason::ExcludedProcess),
         PRIVACY_ELEVATED => Some(PrivacyBlockReason::ElevatedProcess),
+        PRIVACY_REMOTE => Some(PrivacyBlockReason::RemoteInput),
         _ => Some(PrivacyBlockReason::InspectionUnavailable),
     }
 }
@@ -13777,6 +14146,7 @@ const fn privacy_reason_label(reason: u8) -> Option<&'static str> {
         PRIVACY_EXCLUDED => Some("excluded"),
         PRIVACY_UNAVAILABLE => Some("unavailable"),
         PRIVACY_ELEVATED => Some("elevated"),
+        PRIVACY_REMOTE => Some("remote-input"),
         _ => None,
     }
 }
@@ -15724,7 +16094,12 @@ mod tests {
         let (mut processor, receiver) = processor_with_diagnostics();
         assert!(
             processor
-                .apply_paste_attempt_result(TextEditAttempt::Cancelled, 42, PasteRoute::Backend)
+                .apply_paste_attempt_result(
+                    TextEditAttempt::Cancelled,
+                    42,
+                    PasteRoute::Backend,
+                    PastePatience::Automatic
+                )
                 .is_none()
         );
         let lines: Vec<String> = receiver
@@ -15746,7 +16121,12 @@ mod tests {
         let mut processor = InputProcessor::new(Arc::clone(&metrics), 0);
         assert!(
             processor
-                .apply_paste_attempt_result(TextEditAttempt::Cancelled, 7, PasteRoute::Backend)
+                .apply_paste_attempt_result(
+                    TextEditAttempt::Cancelled,
+                    7,
+                    PasteRoute::Backend,
+                    PastePatience::Automatic
+                )
                 .is_none()
         );
         assert!(metrics.auto_enabled.load(Ordering::Acquire));
@@ -15755,7 +16135,8 @@ mod tests {
                 .apply_paste_attempt_result(
                     TextEditAttempt::Failed(ConversionFailureReason::ClipboardEdit),
                     8,
-                    PasteRoute::Backend
+                    PasteRoute::Backend,
+                    PastePatience::Automatic,
                 )
                 .is_none()
         );
@@ -15820,7 +16201,12 @@ mod tests {
         metrics.auto_enabled.store(true, Ordering::Release);
         let mut processor = InputProcessor::new(Arc::clone(&metrics), 0);
         assert_eq!(
-            processor.apply_paste_attempt_result(TextEditAttempt::Applied, 5, PasteRoute::Backend),
+            processor.apply_paste_attempt_result(
+                TextEditAttempt::Applied,
+                5,
+                PasteRoute::Backend,
+                PastePatience::Automatic
+            ),
             Some(EditStrategy::ProtectedPaste)
         );
         // The clipboard is counted by the paste (every_paste_that_could_not_give_the_…).
@@ -15828,7 +16214,8 @@ mod tests {
             processor.apply_paste_attempt_result(
                 TextEditAttempt::AppliedClipboardNotRestored,
                 6,
-                PasteRoute::Backend
+                PasteRoute::Backend,
+                PastePatience::Automatic,
             ),
             Some(EditStrategy::ProtectedPaste)
         );
@@ -15836,7 +16223,8 @@ mod tests {
             processor.apply_paste_attempt_result(
                 TextEditAttempt::Cancelled,
                 7,
-                PasteRoute::Backend
+                PasteRoute::Backend,
+                PastePatience::Automatic,
             ),
             None
         );
@@ -15845,7 +16233,8 @@ mod tests {
             processor.apply_paste_attempt_result(
                 TextEditAttempt::Failed(ConversionFailureReason::ClipboardEdit),
                 8,
-                PasteRoute::Backend
+                PasteRoute::Backend,
+                PastePatience::Automatic,
             ),
             None
         );
@@ -20344,6 +20733,77 @@ mod tests {
         assert!(metrics.safety_paused.load(Ordering::Acquire));
     }
 
+    /// A busy terminal once took longer than the switch timeout for one single-letter word, and
+    /// automatic conversion stayed off for hours although no text had been touched. The switch
+    /// fails here because the test's window is not the foreground one, so no input is sent.
+    #[test]
+    fn only_three_failed_layout_switches_in_a_row_pause_automatic_conversion() {
+        let (mut processor, receiver) = processor_in_field(EDITOR, None);
+        let metrics = Arc::clone(&processor.metrics);
+        metrics.auto_enabled.store(true, Ordering::Release);
+        metrics.active_gate_token.store(5, Ordering::Release);
+        metrics.forwarded_input_sequence.store(5, Ordering::Release);
+        let target = HKL(0x7777 as *mut c_void);
+        let convert = |processor: &mut InputProcessor| {
+            pending_word(processor, 5);
+            let mut pending = processor.pending_conversion.take().unwrap();
+            pending.replay_keys = vec![ReplayKey {
+                scan_code: 0x2c,
+                shift: false,
+                caps_lock: false,
+                extended: false,
+            }];
+            let strategy = processor.complete_physical_conversion(&pending, 5, target);
+            assert_eq!(strategy, None);
+        };
+        processor.remember_word_language(Language::English);
+        new_log_lines(&receiver);
+
+        for in_a_row in 1..LAYOUT_SWITCH_FAILURES_TO_PAUSE {
+            let epoch = metrics.input_epoch.load(Ordering::Acquire);
+            convert(&mut processor);
+            assert!(logged(
+                &new_log_lines(&receiver),
+                "conversion",
+                &format!(
+                    "result=failed reason=layout-switch manual=false edit=none automatic=kept in_a_row={in_a_row}"
+                )
+            ));
+            assert!(metrics.auto_enabled.load(Ordering::Acquire));
+            assert!(!metrics.safety_paused.load(Ordering::Acquire));
+            assert_eq!(metrics.conversion_failures.load(Ordering::Relaxed), 0);
+            // Nothing queued goes stale, the next word may be converted, and the words before it
+            // still describe the text.
+            assert_eq!(metrics.input_epoch.load(Ordering::Acquire), epoch);
+            assert!(!processor.session.is_suppressed());
+            assert_eq!(processor.recent_languages, [Language::English]);
+        }
+
+        // An applied conversion ends the row.
+        pending_word(&mut processor, 5);
+        let applied = processor.pending_conversion.take().unwrap();
+        processor.finish_applied_conversion(applied, 5, target, EditStrategy::PhysicalReplay);
+        for _ in 1..LAYOUT_SWITCH_FAILURES_TO_PAUSE {
+            convert(&mut processor);
+            assert!(metrics.auto_enabled.load(Ordering::Acquire));
+        }
+
+        convert(&mut processor);
+        assert!(!metrics.auto_enabled.load(Ordering::Acquire));
+        assert!(metrics.safety_paused.load(Ordering::Acquire));
+        assert_eq!(metrics.conversion_failures.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            metrics.last_failure_reason.load(Ordering::Acquire),
+            ConversionFailureReason::LayoutSwitch as u8
+        );
+
+        // Switched on again, the count starts over.
+        metrics.auto_enabled.store(true, Ordering::Release);
+        metrics.safety_paused.store(false, Ordering::Release);
+        convert(&mut processor);
+        assert!(metrics.auto_enabled.load(Ordering::Acquire));
+    }
+
     #[test]
     fn text_after_a_shortcut_is_a_manual_token_only() {
         let (mut processor, foreground) = processor_typing_in(0x0409);
@@ -22930,6 +23390,49 @@ mod tests {
         );
     }
 
+    /// UC1: a remote-control client's window sends the keyboard to another computer. The agent
+    /// arms no gate there and tracks no typing, as in an excluded program, and names the reason
+    /// apart. Remote Desktop and virtual machine consoles are not blocked.
+    #[test]
+    fn typing_in_a_remote_control_client_is_not_this_computers_text() {
+        let (mut processor, receiver) =
+            processor_in_field(r"C:\Program Files\RustAdmin\rustadmin.exe", None);
+        for (index, key) in [0x47u16, 0x48, 0x42].into_iter().enumerate() {
+            processor.process_key(letter(key, index as u64 + 1));
+        }
+        processor.process_key(test_raw_key(WM_KEYDOWN, VK_SPACE, 4, 0));
+        let records: Vec<String> = receiver.try_iter().collect();
+        assert!(records.is_empty(), "{records:?}");
+        assert_eq!(
+            processor.privacy_reason,
+            Some(PrivacyBlockReason::RemoteInput)
+        );
+        assert_eq!(
+            processor.metrics.privacy_reason.load(Ordering::Acquire),
+            PRIVACY_REMOTE
+        );
+        assert_eq!(privacy_reason_label(PRIVACY_REMOTE), Some("remote-input"));
+        assert_eq!(
+            privacy_reason_from_code(PRIVACY_REMOTE),
+            Some(PrivacyBlockReason::RemoteInput)
+        );
+        // No gate for a Space typed there.
+        assert!(!should_arm_space_decision_gate(
+            false,
+            true,
+            VK_SPACE.0,
+            true,
+            PRIVACY_REMOTE,
+            false,
+            true
+        ));
+        for image in [r"C:\Windows\System32\mstsc.exe", EDITOR] {
+            let (mut processor, _receiver) = processor_in_field(image, None);
+            processor.process_key(letter(0x47, 1));
+            assert_eq!(processor.privacy_reason, None, "{image}");
+        }
+    }
+
     #[test]
     fn the_first_keys_in_an_excluded_program_block_it_at_once_and_leave_no_line() {
         let (mut processor, foreground) = processor_typing_in(0x0409);
@@ -24664,7 +25167,12 @@ mod tests {
         let mut processor = InputProcessor::new(Arc::clone(&metrics), 0);
         assert!(
             processor
-                .apply_paste_attempt_result(TextEditAttempt::SelectionLeft, 42, PasteRoute::Backend)
+                .apply_paste_attempt_result(
+                    TextEditAttempt::SelectionLeft { pasted: false },
+                    42,
+                    PasteRoute::Backend,
+                    PastePatience::Automatic
+                )
                 .is_none()
         );
         assert!(!metrics.auto_enabled.load(Ordering::Acquire));
@@ -24686,7 +25194,12 @@ mod tests {
         // An undo whose paste may leave the word selected keeps its held keys as well.
         assert!(
             processor
-                .apply_paste_attempt_result(TextEditAttempt::SelectionLeft, 44, PasteRoute::Backend)
+                .apply_paste_attempt_result(
+                    TextEditAttempt::SelectionLeft { pasted: false },
+                    44,
+                    PasteRoute::Backend,
+                    PastePatience::Automatic
+                )
                 .is_none()
         );
         processor.execute_undo(44);
@@ -25164,6 +25677,8 @@ mod tests {
         empties: u32,
         restores: u32,
         snapshot_delay: Duration,
+        /// How long each installation takes, whatever comes of it.
+        install_delay: Duration,
         restore_delay: Duration,
         /// Another program puts this on the clipboard while the copy is taken.
         writer_during_snapshot: Option<String>,
@@ -25178,6 +25693,8 @@ mod tests {
         restore_fails: bool,
         /// Processes that read the replacement (0: without a window), and when.
         readers: Vec<(u32, Instant)>,
+        /// What the copy reports about its steps.
+        steps: SnapshotSteps,
     }
 
     const FAKE_BROKER_OWNER: usize = 7;
@@ -25218,6 +25735,8 @@ mod tests {
         }
 
         fn install(&mut self, text: &str, expected: u32, cancelled: &AtomicBool) -> InstallOutcome {
+            let delay = self.0.lock().unwrap().install_delay;
+            thread::sleep(delay);
             let mut state = self.0.lock().unwrap();
             if state.open_fails || state.open_failures > 0 {
                 state.open_failures = state.open_failures.saturating_sub(1);
@@ -25243,6 +25762,14 @@ mod tests {
             InstallOutcome::Installed {
                 sequence: state.sequence,
             }
+        }
+
+        fn snapshot_steps(&self) -> SnapshotSteps {
+            self.0.lock().unwrap().steps
+        }
+
+        fn empty_snapshot(&self) -> String {
+            String::new()
         }
 
         fn restore(&mut self, expected: Option<u32>, snapshot: &mut String) -> bool {
@@ -25757,6 +26284,275 @@ mod tests {
         assert_eq!(state.lock().unwrap().text, "user text");
         assert_eq!(state.lock().unwrap().empties, 0);
         assert!(begin_fake(&other, &brokers, Duration::from_secs(2)).is_ok());
+    }
+
+    /// Waits until the processor's lingering brokers are over and logs them; the broker lines.
+    fn logged_broker_ends(processor: &InputProcessor, receiver: &Receiver<String>) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while processor.clipboard_brokers.busy() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        processor.log_finished_clipboard_brokers();
+        receiver
+            .try_iter()
+            .filter(|record| record.contains("phase=broker_end"))
+            .collect()
+    }
+
+    #[test]
+    fn a_broker_the_worker_stopped_waiting_for_says_why_when_it_ends() {
+        let (processor, receiver) = processor_with_diagnostics();
+        let state = fake_clipboard("user text");
+        {
+            let mut state = state.lock().unwrap();
+            state.snapshot_delay = Duration::from_millis(60);
+            state.open_fails = true;
+            state.holder = std::process::id();
+            state.steps = SnapshotSteps {
+                get_ms: 1,
+                enum_ms: 2,
+                read_ms: 4400,
+                formats: 4,
+                slowest_format: 13,
+                slowest_ms: 4400,
+                stopped: None,
+            };
+        }
+        assert!(matches!(
+            begin_fake(
+                &state,
+                &processor.clipboard_brokers,
+                Duration::from_millis(10)
+            ),
+            Err(ClipboardBeginFailure::NotInstalled(None))
+        ));
+        let lines = logged_broker_ends(&processor, &receiver);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("result=Untouched reason=Open attempts=1 holder="),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains("holder=none"), "{lines:?}");
+        assert!(
+            lines[0].contains(
+                "get_ms=1 enum_ms=2 read_ms=4400 formats=4 slowest_format=cf13 slowest_ms=4400"
+            ),
+            "{lines:?}"
+        );
+        assert!(lines[0].contains("snapshot_ms="), "{lines:?}");
+        assert!(!lines[0].contains("user text"));
+    }
+
+    #[test]
+    fn a_broker_times_its_copy_of_the_users_clipboard() {
+        let brokers = ClipboardBrokers::default();
+        let state = fake_clipboard("user text");
+        state.lock().unwrap().snapshot_delay = Duration::from_millis(40);
+        let clipboard = begin_fake(&state, &brokers, Duration::from_secs(2)).unwrap();
+        let timings = clipboard.timings();
+        assert!(timings.snapshot_ms >= 40, "{timings:?}");
+        assert!(timings.snapshot_ms < 2000, "{timings:?}");
+    }
+
+    #[test]
+    fn a_broker_that_refuses_in_time_is_logged_with_its_reason_too() {
+        let (processor, receiver) = processor_with_diagnostics();
+        let state = fake_clipboard("user text");
+        state.lock().unwrap().snapshot_failures = 10;
+        assert!(matches!(
+            begin_fake(&state, &processor.clipboard_brokers, Duration::from_secs(2)),
+            Err(ClipboardBeginFailure::NotInstalled(Some(_)))
+        ));
+        let lines = logged_broker_ends(&processor, &receiver);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("result=Untouched reason=Snapshot attempts=3 holder=none"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_broker_says_where_its_copy_stopped_and_how_long_all_its_attempts_took() {
+        let (processor, receiver) = processor_with_diagnostics();
+        let state = fake_clipboard("user text");
+        {
+            let mut state = state.lock().unwrap();
+            state.snapshot_failures = 10;
+            state.snapshot_delay = Duration::from_millis(40);
+            state.steps = SnapshotSteps {
+                get_ms: 3,
+                formats: 2,
+                stopped: Some((SnapshotStop::Read, 0x8004_0064_u32 as i32)),
+                ..SnapshotSteps::default()
+            };
+        }
+        assert!(matches!(
+            begin_fake(&state, &processor.clipboard_brokers, Duration::from_secs(2)),
+            Err(ClipboardBeginFailure::NotInstalled(Some(_)))
+        ));
+        let lines = logged_broker_ends(&processor, &receiver);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("reason=Snapshot attempts=3 "),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0].contains(" stopped=Read error=0x80040064"),
+            "{lines:?}"
+        );
+        // Three copies of 40 ms each, and the waits between them.
+        let attempts_ms: u32 = lines[0]
+            .split(' ')
+            .find_map(|field| field.strip_prefix("attempts_ms="))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!((120..2000).contains(&attempts_ms), "{lines:?}");
+        assert!(!lines[0].contains("user text"));
+    }
+
+    /// The broker's refusals that a worker may not have waited for, each in its broker's end:
+    /// one that emptied the clipboard and put it back, and one that could not start.
+    #[test]
+    fn a_broker_that_emptied_the_clipboard_or_could_not_start_says_so_when_it_ends() {
+        let (processor, receiver) = processor_with_diagnostics();
+        let state = fake_clipboard("user text");
+        state.lock().unwrap().install_fails_after_empty = true;
+        assert!(matches!(
+            begin_fake(&state, &processor.clipboard_brokers, Duration::from_secs(2)),
+            Err(ClipboardBeginFailure::NotInstalled(Some(_)))
+        ));
+        assert!(
+            ProtectedClipboard::begin_with(
+                "привет",
+                Duration::from_secs(2),
+                &processor.clipboard_brokers,
+                (FAKE_TARGET, Duration::from_secs(2)),
+                || None::<FakeClipboard>,
+                Box::new(|| (1, 99)),
+            )
+            .is_err()
+        );
+        let lines = logged_broker_ends(&processor, &receiver);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("reason=Emptied attempts=1 holder=none")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("result=Untouched reason=Setup attempts=1 holder=none")),
+            "{lines:?}"
+        );
+    }
+
+    /// All the attempts' time takes in the last installation too.
+    #[test]
+    fn all_the_attempts_count_their_installations() {
+        let (processor, receiver) = processor_with_diagnostics();
+        let state = fake_clipboard("user text");
+        {
+            let mut state = state.lock().unwrap();
+            state.open_fails = true;
+            state.install_delay = Duration::from_millis(100);
+        }
+        assert!(matches!(
+            begin_fake(&state, &processor.clipboard_brokers, Duration::from_secs(2)),
+            Err(ClipboardBeginFailure::NotInstalled(Some(_)))
+        ));
+        let lines = logged_broker_ends(&processor, &receiver);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("reason=Open attempts=3 "), "{lines:?}");
+        // Three installations of 100 ms and the waits between them; without the last one it
+        // would be about 230.
+        let attempts_ms: u32 = lines[0]
+            .split(' ')
+            .find_map(|field| field.strip_prefix("attempts_ms="))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("{lines:?}"));
+        assert!((300..3000).contains(&attempts_ms), "{lines:?}");
+    }
+
+    /// UC1, the owner's setting `replace_unsaved_clipboard`: a clipboard that cannot be copied
+    /// (virtual files a program no longer provides) is replaced anyway, and emptied when the
+    /// paste is over. Without the setting the paste does not go ahead.
+    #[test]
+    fn a_clipboard_that_cannot_be_copied_is_replaced_and_emptied_only_when_allowed() {
+        let brokers = ClipboardBrokers::default();
+        let state = fake_clipboard("virtual files");
+        state.lock().unwrap().snapshot_failures = 10;
+        assert!(matches!(
+            begin_fake(&state, &brokers, Duration::from_secs(2)),
+            Err(ClipboardBeginFailure::NotInstalled(Some(BrokerRefusal {
+                reason: BrokerFailure::Snapshot,
+                ..
+            })))
+        ));
+        assert_eq!(state.lock().unwrap().empties, 0);
+        assert_eq!(state.lock().unwrap().text, "virtual files");
+        assert!(
+            reap_all(&brokers)
+                .iter()
+                .all(|end| *end == BrokerEnd::Untouched)
+        );
+
+        brokers.set_replace_unsaved(true);
+        state.lock().unwrap().snapshot_failures = 10;
+        let mut clipboard = begin_fake(&state, &brokers, Duration::from_secs(2)).unwrap();
+        assert!(!clipboard.saved());
+        assert_eq!(state.lock().unwrap().text, "привет");
+        assert!(clipboard.restore());
+        assert_eq!(state.lock().unwrap().text, "", "emptied, not put back");
+        drop(clipboard);
+        assert!(reap_all(&brokers).is_empty());
+
+        // A clipboard that was copied is put back as before.
+        state.lock().unwrap().snapshot_failures = 0;
+        let mut clipboard = begin_fake(&state, &brokers, Duration::from_secs(2)).unwrap();
+        assert!(clipboard.saved());
+        assert!(clipboard.restore());
+        assert_eq!(state.lock().unwrap().text, "");
+    }
+
+    /// The setting only covers a copy that failed: a clipboard another program holds open, or one
+    /// that changed meanwhile, is never replaced.
+    #[test]
+    fn a_clipboard_held_open_is_not_replaced_even_when_unsaved_ones_are() {
+        let brokers = ClipboardBrokers::default();
+        brokers.set_replace_unsaved(true);
+        let state = fake_clipboard("user text");
+        state.lock().unwrap().open_fails = true;
+        assert!(matches!(
+            begin_fake(&state, &brokers, Duration::from_secs(2)),
+            Err(ClipboardBeginFailure::NotInstalled(Some(BrokerRefusal {
+                reason: BrokerFailure::Open,
+                ..
+            })))
+        ));
+        assert_eq!(state.lock().unwrap().text, "user text");
+        assert_eq!(state.lock().unwrap().empties, 0);
+    }
+
+    #[test]
+    fn a_copy_that_did_not_stop_says_nothing_of_a_stop() {
+        let timings = BrokerTimings {
+            snapshot_ms: 5,
+            ..BrokerTimings::default()
+        };
+        let text = InputProcessor::broker_timings_text(timings);
+        assert!(!text.contains("stopped="), "{text}");
+        assert!(text.contains("attempts_ms=0"), "{text}");
+    }
+
+    #[test]
+    fn a_clipboard_format_is_named_without_its_content() {
+        use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+        assert_eq!(clipboard_format_label(13), "cf13");
+        assert_eq!(clipboard_format_label(0), "cf0");
+        let registered = unsafe { RegisterClipboardFormatW(w!("AKL Test Format")) };
+        assert_eq!(clipboard_format_label(registered), "AKL_Test_Format");
     }
 
     #[test]
@@ -26370,7 +27166,7 @@ mod tests {
                     .store(BACKEND_CAPABILITY_PROBE, Ordering::Release);
                 assert!(
                     processor
-                        .apply_paste_attempt_result(attempt, 5, route)
+                        .apply_paste_attempt_result(attempt, 5, route, PastePatience::Automatic)
                         .is_none()
                 );
                 assert!(
@@ -26389,7 +27185,8 @@ mod tests {
             processor.apply_paste_attempt_result(
                 TextEditAttempt::Applied,
                 6,
-                PasteRoute::CapabilityProbe
+                PasteRoute::CapabilityProbe,
+                PastePatience::Automatic,
             ),
             Some(EditStrategy::ProtectedPaste)
         );
@@ -26408,7 +27205,8 @@ mod tests {
                     .apply_paste_attempt_result(
                         TextEditAttempt::Failed(reason),
                         7,
-                        PasteRoute::Backend
+                        PasteRoute::Backend,
+                        PastePatience::Automatic,
                     )
                     .is_none()
             );
@@ -26477,7 +27275,7 @@ mod tests {
             .store(5, Ordering::Release);
         assert_eq!(
             processor.abandon_selection(foreground, 5, TextEditAttempt::Cancelled),
-            TextEditAttempt::SelectionLeft
+            TextEditAttempt::SelectionLeft { pasted: false }
         );
         assert_eq!(
             processor.privacy_guard.last_barrier_report().cleanup,
@@ -26494,7 +27292,7 @@ mod tests {
             .store(6, Ordering::Release);
         assert_eq!(
             processor.abandon_selection(foreground, 5, TextEditAttempt::Cancelled),
-            TextEditAttempt::SelectionLeft
+            TextEditAttempt::SelectionLeft { pasted: false }
         );
         assert_eq!(processor.privacy_guard.last_barrier_report().cleanup, None);
         let cleanups: Vec<String> = receiver
@@ -26519,7 +27317,12 @@ mod tests {
             .store(50, Ordering::Release);
         assert!(
             processor
-                .apply_paste_attempt_result(TextEditAttempt::SelectionLeft, 42, PasteRoute::Backend)
+                .apply_paste_attempt_result(
+                    TextEditAttempt::SelectionLeft { pasted: false },
+                    42,
+                    PasteRoute::Backend,
+                    PastePatience::Automatic
+                )
                 .is_none()
         );
         assert_eq!(
@@ -27658,7 +28461,15 @@ mod tests {
         foreground: ForegroundContext,
         script: impl FnOnce(&Arc<ObserverMetrics>) -> ScriptedPaste,
     ) -> InputProcessor {
-        let (mut processor, _receiver) = processor_in_field(EDITOR, None);
+        paste_processor_with_log(foreground, script).0
+    }
+
+    /// `paste_processor` with its diagnostics log.
+    fn paste_processor_with_log(
+        foreground: ForegroundContext,
+        script: impl FnOnce(&Arc<ObserverMetrics>) -> ScriptedPaste,
+    ) -> (InputProcessor, Receiver<String>) {
+        let (mut processor, receiver) = processor_in_field(EDITOR, None);
         processor.foreground_override = Some(foreground);
         let metrics = &processor.metrics;
         metrics
@@ -27669,7 +28480,7 @@ mod tests {
             .store(PASTE_SEQUENCE, Ordering::Release);
         let script = script(metrics);
         processor.paste_seam = Some(RefCell::new(Box::new(script)));
-        processor
+        (processor, receiver)
     }
 
     /// A click: the edit's input is no longer current.
@@ -27717,7 +28528,7 @@ mod tests {
         });
         assert_eq!(
             run_paste(&processor, PastePatience::Automatic),
-            TextEditAttempt::SelectionLeft
+            TextEditAttempt::SelectionLeft { pasted: false }
         );
         assert_eq!(state.lock().unwrap().text, "привет");
         assert_eq!(failures(&processor), 1);
@@ -27758,7 +28569,12 @@ mod tests {
             let mut processor = paste_processor(test_foreground(), |_| script);
             let outcome = run_paste(&processor, PastePatience::Automatic);
             assert_eq!(outcome, TextEditAttempt::AppliedClipboardNotRestored);
-            processor.apply_paste_attempt_result(outcome, PASTE_SEQUENCE, PasteRoute::Backend);
+            processor.apply_paste_attempt_result(
+                outcome,
+                PASTE_SEQUENCE,
+                PasteRoute::Backend,
+                PastePatience::Automatic,
+            );
             assert_eq!(failures(&processor), 0, "fails={fails}: not known yet");
             reap(&processor);
             assert_eq!(failures(&processor), counted, "fails={fails}");
@@ -28772,7 +29588,7 @@ mod tests {
             (
                 (TextBarrierStatus::Mismatch, Some(Unverified)),
                 false,
-                TextEditAttempt::SelectionLeft,
+                TextEditAttempt::SelectionLeft { pasted: false },
                 &["select"][..],
             ),
             // The clipboard did not take the replacement: a busy clipboard is a word left alone.
@@ -28796,6 +29612,280 @@ mod tests {
             assert_eq!(state.lock().unwrap().text, "password");
             assert_eq!(state.lock().unwrap().empties, 0);
         }
+    }
+
+    /// A clipboard that was taken is logged with how long its copy took.
+    #[test]
+    fn a_clipboard_that_was_taken_is_logged_with_its_timings() {
+        let (script, _steps, state) = scripted_paste();
+        {
+            let mut state = state.lock().unwrap();
+            state.snapshot_delay = Duration::from_millis(20);
+            state.steps = SnapshotSteps {
+                get_ms: 3,
+                enum_ms: 1,
+                formats: 4,
+                ..SnapshotSteps::default()
+            };
+        }
+        let (processor, receiver) = paste_processor_with_log(test_foreground(), |_| script);
+        assert_eq!(
+            run_paste(&processor, PastePatience::Automatic),
+            TextEditAttempt::Applied
+        );
+        let ready: Vec<String> = receiver
+            .try_iter()
+            .filter(|record| record.contains("phase=clipboard_prepare result=ready"))
+            .collect();
+        assert_eq!(ready.len(), 1, "{ready:?}");
+        assert!(
+            ready[0].contains(" get_ms=3 enum_ms=1 read_ms=0 formats=4 "),
+            "{ready:?}"
+        );
+        assert!(ready[0].contains(" snapshot_ms="), "{ready:?}");
+        assert!(!ready[0].contains("password"), "{ready:?}");
+    }
+
+    /// UC1: with `replace_unsaved_clipboard`, a paste over a clipboard that cannot be copied
+    /// converts the word, empties the clipboard after it and counts the clipboard as not given
+    /// back, once; the log says the clipboard was not saved, never what it held.
+    #[test]
+    fn a_paste_over_a_clipboard_that_cannot_be_copied_follows_the_setting() {
+        for replace in [false, true] {
+            let (script, _steps, state) = scripted_paste();
+            state.lock().unwrap().snapshot_failures = 10;
+            let (mut processor, receiver) = paste_processor_with_log(test_foreground(), |_| script);
+            processor.settings.replace_unsaved_clipboard = replace;
+            let attempt = run_paste(&processor, PastePatience::Manual);
+            let failures = processor
+                .metrics
+                .clipboard_restore_failures
+                .load(Ordering::Acquire);
+            let prepare: Vec<String> = receiver
+                .try_iter()
+                .filter(|record| record.contains("phase=clipboard_prepare"))
+                .collect();
+            assert_eq!(prepare.len(), 1, "{prepare:?}");
+            assert!(!prepare[0].contains("password"), "{prepare:?}");
+            if replace {
+                assert_eq!(attempt, TextEditAttempt::Applied);
+                assert_eq!(state.lock().unwrap().text, "", "emptied after the paste");
+                assert_eq!(failures, 1, "the lost clipboard is reported once");
+                assert!(
+                    prepare[0].contains("result=ready") && prepare[0].contains(" saved=false"),
+                    "{prepare:?}"
+                );
+            } else {
+                assert_eq!(attempt, TextEditAttempt::Cancelled);
+                assert_eq!(state.lock().unwrap().text, "password");
+                assert_eq!(failures, 0);
+                assert!(
+                    prepare[0].contains("result=NotInstalled reason=Snapshot"),
+                    "{prepare:?}"
+                );
+            }
+        }
+    }
+
+    /// A clipboard that was not saved is reported once, also when emptying it fails later.
+    #[test]
+    fn a_clipboard_that_was_not_saved_is_reported_once_whatever_comes_after() {
+        let (script, _steps, state) = scripted_paste();
+        {
+            let mut state = state.lock().unwrap();
+            state.snapshot_failures = 10;
+            state.restore_fails = true;
+        }
+        let (mut processor, _receiver) = paste_processor_with_log(test_foreground(), |_| script);
+        processor.settings.replace_unsaved_clipboard = true;
+        // The edit is confirmed; only emptying the clipboard failed.
+        assert_eq!(
+            run_paste(&processor, PastePatience::Manual),
+            TextEditAttempt::AppliedClipboardNotRestored
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while processor.clipboard_brokers.busy() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        processor.log_finished_clipboard_brokers();
+        assert_eq!(
+            processor
+                .metrics
+                .clipboard_restore_failures
+                .load(Ordering::Acquire),
+            1
+        );
+    }
+
+    /// A copy that fails for a moment (a clipboard listener) is no unsaved clipboard: the setting
+    /// acts only after every attempt failed, and the user's clipboard comes back.
+    #[test]
+    fn a_copy_that_fails_only_for_a_moment_is_still_saved() {
+        let brokers = ClipboardBrokers::default();
+        brokers.set_replace_unsaved(true);
+        let state = fake_clipboard("user text");
+        state.lock().unwrap().snapshot_failures = CLIPBOARD_INSTALL_ATTEMPTS - 1;
+        let mut clipboard = begin_fake(&state, &brokers, Duration::from_secs(2)).unwrap();
+        assert!(clipboard.saved());
+        assert!(clipboard.restore());
+        assert_eq!(state.lock().unwrap().text, "user text");
+    }
+
+    /// An unsaved clipboard is reported when the replacement goes there, and not again by the
+    /// paths that report a clipboard that did not come back: before the Ctrl+V, and a broker the
+    /// worker stopped waiting for whose paste's target never read the replacement.
+    #[test]
+    fn an_unsaved_clipboard_is_not_reported_again_by_a_later_step() {
+        let failures = |processor: &InputProcessor| {
+            processor
+                .metrics
+                .clipboard_restore_failures
+                .load(Ordering::Acquire)
+        };
+        // A click before the Ctrl+V, and emptying the clipboard fails.
+        let (script, _steps, state) = scripted_paste();
+        {
+            let mut state = state.lock().unwrap();
+            state.snapshot_failures = 10;
+            state.restore_fails = true;
+        }
+        let (mut processor, _receiver) = paste_processor_with_log(test_foreground(), |metrics| {
+            script.after("begin", user_clicks(metrics))
+        });
+        processor.settings.replace_unsaved_clipboard = true;
+        assert_eq!(
+            run_paste(&processor, PastePatience::Manual),
+            TextEditAttempt::SelectionLeft { pasted: false }
+        );
+        assert_eq!(failures(&processor), 1);
+        // A paste that was not confirmed, whose target never reads the replacement.
+        let state = fake_clipboard("password");
+        state.lock().unwrap().snapshot_failures = 10;
+        let (mut script, _steps) = ScriptedPaste::new(PasteClipboard::Fake(
+            Arc::clone(&state),
+            Duration::from_millis(100),
+        ));
+        script.commits = VecDeque::from([ReplayAttempt::Cancelled, ReplayAttempt::Cancelled]);
+        let (mut processor, receiver) = paste_processor_with_log(test_foreground(), |_| script);
+        processor.settings.replace_unsaved_clipboard = true;
+        let _ = run_paste(&processor, PastePatience::Manual);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while processor.clipboard_brokers.busy() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        processor.log_finished_clipboard_brokers();
+        let ends: Vec<String> = receiver
+            .try_iter()
+            .filter(|record| record.contains("phase=broker_end"))
+            .collect();
+        assert!(
+            ends.iter().any(|record| record.contains("result=Unread")),
+            "{ends:?}"
+        );
+        assert_eq!(failures(&processor), 1);
+    }
+
+    /// CLIP1, the owner's decision: a Pause whose clipboard could not be taken, in a field that
+    /// does not show the selection gone, changed no text. Automatic conversion stays on; the word
+    /// may still be selected, so the held keys stay kept for recovery as before.
+    #[test]
+    fn a_pause_whose_paste_was_never_sent_keeps_automatic_conversion_on() {
+        let (mut script, steps, state) = scripted_paste();
+        script.collapse = SelectionCleanup::Unverified;
+        state.lock().unwrap().open_fails = true;
+        let (mut processor, receiver) = paste_processor_with_log(test_foreground(), |_| script);
+        let attempt = run_paste(&processor, PastePatience::Manual);
+        assert_eq!(attempt, TextEditAttempt::SelectionLeft { pasted: false });
+        assert_eq!(steps.lock().unwrap().steps, ["select", "begin", "collapse"]);
+        assert_eq!(state.lock().unwrap().text, "password");
+        processor
+            .metrics
+            .auto_enabled
+            .store(true, Ordering::Release);
+        assert!(
+            processor
+                .apply_paste_attempt_result(
+                    attempt,
+                    PASTE_SEQUENCE,
+                    PasteRoute::Backend,
+                    PastePatience::Manual
+                )
+                .is_none()
+        );
+        assert!(processor.metrics.auto_enabled.load(Ordering::Acquire));
+        assert!(!processor.metrics.safety_paused.load(Ordering::Acquire));
+        assert_eq!(
+            processor
+                .metrics
+                .conversion_failures
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            processor
+                .metrics
+                .selection_left_token
+                .load(Ordering::Acquire),
+            PASTE_SEQUENCE
+        );
+        processor.end_conversion_gate(PASTE_SEQUENCE);
+        assert_eq!(processor.last_gate_retention_token, PASTE_SEQUENCE);
+        let conversions: Vec<String> = receiver
+            .try_iter()
+            .filter(|record| record.contains("event=conversion"))
+            .collect();
+        assert!(
+            conversions.iter().any(|record| record.contains(
+                "result=failed reason=selection-left manual=true edit=none automatic=kept"
+            )),
+            "{conversions:?}"
+        );
+    }
+
+    /// A Pause whose Ctrl+V was sent may still change the text, and an automatic conversion is not
+    /// watched by the user: a selection left by either still pauses automatic conversion.
+    #[test]
+    fn a_selection_left_after_a_ctrl_v_or_by_an_automatic_conversion_still_pauses() {
+        for (pasted, patience) in [
+            (true, PastePatience::Manual),
+            (false, PastePatience::Automatic),
+            (true, PastePatience::Automatic),
+        ] {
+            let metrics = Arc::new(ObserverMetrics::default());
+            metrics.auto_enabled.store(true, Ordering::Release);
+            let mut processor = InputProcessor::new(Arc::clone(&metrics), 0);
+            assert!(
+                processor
+                    .apply_paste_attempt_result(
+                        TextEditAttempt::SelectionLeft { pasted },
+                        42,
+                        PasteRoute::Backend,
+                        patience
+                    )
+                    .is_none()
+            );
+            assert!(
+                !metrics.auto_enabled.load(Ordering::Acquire),
+                "{pasted} {patience:?}"
+            );
+            assert_eq!(
+                metrics.last_failure_reason.load(Ordering::Acquire),
+                ConversionFailureReason::SelectionLeft as u8
+            );
+        }
+    }
+
+    /// A selection left after the Ctrl+V went out says so: the replacement may still land.
+    #[test]
+    fn a_selection_left_after_the_ctrl_v_says_the_paste_was_sent() {
+        let (mut script, _steps, _state) = scripted_paste();
+        script.commits = VecDeque::from([ReplayAttempt::Failed]);
+        script.collapse = SelectionCleanup::Unverified;
+        let processor = paste_processor(test_foreground(), |_| script);
+        assert_eq!(
+            run_paste(&processor, PastePatience::Manual),
+            TextEditAttempt::SelectionLeft { pasted: true }
+        );
     }
 
     #[test]
@@ -28851,7 +29941,7 @@ mod tests {
         });
         assert_eq!(
             run_paste(&processor, PastePatience::Automatic),
-            TextEditAttempt::SelectionLeft
+            TextEditAttempt::SelectionLeft { pasted: false }
         );
         assert_eq!(steps.lock().unwrap().steps, ["select", "begin"]);
         assert_eq!(state.lock().unwrap().text, "password");
@@ -28866,7 +29956,7 @@ mod tests {
         });
         assert_eq!(
             run_paste(&processor, PastePatience::Automatic),
-            TextEditAttempt::SelectionLeft
+            TextEditAttempt::SelectionLeft { pasted: true }
         );
         assert_eq!(
             steps.lock().unwrap().steps,
@@ -28881,7 +29971,7 @@ mod tests {
         let processor = paste_processor(test_foreground(), |_| script);
         assert_eq!(
             run_paste(&processor, PastePatience::Automatic),
-            TextEditAttempt::SelectionLeft
+            TextEditAttempt::SelectionLeft { pasted: true }
         );
         assert_eq!(
             steps.lock().unwrap().steps,
@@ -29515,26 +30605,14 @@ public class AklWindowlessReader : Form {
     impl DesktopField {
         const CONFIGURE: u32 = 0x8040;
 
-        /// Starts the field and brings it to the front. Started by this process it may not take
-        /// the foreground by itself, and Start's search window can keep it after a first sign-in:
-        /// the search is dismissed and the field is clicked, as the user would. Only the field
-        /// itself is clicked: a click goes to whatever lies on that point, and a Windows Terminal
-        /// window there opened a new tab on its "+" button.
+        /// Starts the field and brings it to the front (`bring_to_front`).
         fn start() -> Self {
             Self::start_script(DESKTOP_FIELD_SCRIPT, w!("AutoKeyboardLayot busy field"))
         }
 
         /// Starts the field of `source`, whose window has the title `title`.
         fn start_script(source: &str, title: PCWSTR) -> Self {
-            use windows::Win32::Foundation::{POINT, RECT};
-            use windows::Win32::UI::Input::KeyboardAndMouse::{
-                INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-                MOUSEEVENTF_MOVE, MOUSEINPUT,
-            };
-            use windows::Win32::UI::WindowsAndMessaging::{
-                AllowSetForegroundWindow, FindWindowW, GA_ROOT, GetAncestor, GetSystemMetrics,
-                GetWindowRect, SM_CXSCREEN, SM_CYSCREEN, SetForegroundWindow, WindowFromPoint,
-            };
+            use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, FindWindowW};
             let escape = [
                 keyboard_input(VK_ESCAPE, 0, Default::default()),
                 keyboard_input(VK_ESCAPE, 0, KEYEVENTF_KEYUP),
@@ -29557,6 +30635,7 @@ public class AklWindowlessReader : Form {
                     .spawn()
                     .expect("start the field")
             };
+            // Built before it is in front, so that the field is ended if it never comes there.
             let mut field = Self {
                 child,
                 script,
@@ -29565,61 +30644,21 @@ public class AklWindowlessReader : Form {
             unsafe {
                 let _ = AllowSetForegroundWindow(field.child.id());
             }
-            let deadline = Instant::now() + Duration::from_secs(30);
-            loop {
-                if let Some(context) = current_foreground_context()
-                    && context.process_id == field.child.id()
-                    && context.focus != 0
-                {
-                    field.context = context;
-                    return field;
-                }
-                if let Ok(window) = unsafe { FindWindowW(None, title) } {
-                    unsafe {
-                        let _ = SetForegroundWindow(window);
-                    }
-                    let mut rect = RECT::default();
-                    if unsafe { GetWindowRect(window, &mut rect) }.is_ok() {
-                        let width = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(2);
-                        let height = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(2);
-                        let centre = POINT {
-                            x: (rect.left + rect.right) / 2,
-                            y: (rect.top + rect.bottom) / 2,
-                        };
-                        let mouse = |flags| INPUT {
-                            r#type: INPUT_MOUSE,
-                            Anonymous: INPUT_0 {
-                                mi: MOUSEINPUT {
-                                    dx: centre.x * 65_535 / (width - 1),
-                                    dy: centre.y * 65_535 / (height - 1),
-                                    dwFlags: flags | MOUSEEVENTF_ABSOLUTE,
-                                    ..Default::default()
-                                },
-                            },
-                        };
-                        let click = [
-                            mouse(MOUSEEVENTF_MOVE),
-                            mouse(MOUSEEVENTF_LEFTDOWN),
-                            mouse(MOUSEEVENTF_LEFTUP),
-                        ];
-                        let under = unsafe { GetAncestor(WindowFromPoint(centre), GA_ROOT) };
-                        if under == window {
-                            assert!(send_input_batch(&click));
-                        } else {
-                            eprintln!(
-                                "field: not clicked, covered by {:?}",
-                                Self::window_class(under.0 as usize)
-                            );
-                        }
-                    }
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "the field did not take the foreground: {:?}",
-                    current_foreground_context()
-                );
-                thread::sleep(Duration::from_millis(100));
-            }
+            field.context = bring_to_front(
+                || unsafe { FindWindowW(None, title) }.ok(),
+                field.child.id(),
+            );
+            field
+        }
+
+        /// Brings the field back to the front, after another window took it.
+        fn come_forward(&self, title: PCWSTR) {
+            use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+            let context = bring_to_front(
+                || unsafe { FindWindowW(None, title) }.ok(),
+                self.context.process_id,
+            );
+            assert_eq!(context.focus, self.context.focus, "the field's focus moved");
         }
 
         fn send(window: usize, message: u32, wparam: usize, lparam: isize) -> usize {
@@ -29735,6 +30774,78 @@ public class AklWindowlessReader : Form {
                 }
             }
             text
+        }
+    }
+
+    /// Brings the window `find` gives, of `process`, to the front with the keyboard focus, as the
+    /// user would, and returns the foreground then. Started by this process a window may not take
+    /// the foreground by itself, and Start's search window can keep it after a first sign-in: the
+    /// window is asked to come forward and clicked at its centre. Only the window itself is
+    /// clicked: a click goes to whatever lies on that point, and a Windows Terminal window there
+    /// opened a new tab on its "+" button.
+    fn bring_to_front(find: impl Fn() -> Option<HWND>, process: u32) -> ForegroundContext {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+            MOUSEEVENTF_MOVE, MOUSEINPUT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GA_ROOT, GetAncestor, GetSystemMetrics, GetWindowRect, SM_CXSCREEN, SM_CYSCREEN,
+            SetForegroundWindow, WindowFromPoint,
+        };
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(context) = current_foreground_context()
+                && context.process_id == process
+                && context.focus != 0
+            {
+                return context;
+            }
+            if let Some(window) = find() {
+                unsafe {
+                    let _ = SetForegroundWindow(window);
+                }
+                let mut rect = RECT::default();
+                if unsafe { GetWindowRect(window, &mut rect) }.is_ok() {
+                    let width = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(2);
+                    let height = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(2);
+                    let centre = POINT {
+                        x: (rect.left + rect.right) / 2,
+                        y: (rect.top + rect.bottom) / 2,
+                    };
+                    let mouse = |flags| INPUT {
+                        r#type: INPUT_MOUSE,
+                        Anonymous: INPUT_0 {
+                            mi: MOUSEINPUT {
+                                dx: centre.x * 65_535 / (width - 1),
+                                dy: centre.y * 65_535 / (height - 1),
+                                dwFlags: flags | MOUSEEVENTF_ABSOLUTE,
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    let click = [
+                        mouse(MOUSEEVENTF_MOVE),
+                        mouse(MOUSEEVENTF_LEFTDOWN),
+                        mouse(MOUSEEVENTF_LEFTUP),
+                    ];
+                    let under = unsafe { GetAncestor(WindowFromPoint(centre), GA_ROOT) };
+                    if under == window {
+                        assert!(send_input_batch(&click));
+                    } else {
+                        eprintln!(
+                            "window: not clicked, covered by {:?}",
+                            DesktopField::window_class(under.0 as usize)
+                        );
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the window did not take the foreground: {:?}",
+                current_foreground_context()
+            );
+            thread::sleep(Duration::from_millis(100));
         }
     }
 
@@ -30130,6 +31241,16 @@ public class AklWindowlessReader : Form {
         route: &str,
         scenario: impl FnOnce(&DesktopTyping) -> Vec<(String, String, String)>,
     ) {
+        on_the_desktop_configured(route, |_| {}, scenario);
+    }
+
+    /// `on_the_desktop_with_conversion_on_enter` with the configuration changed by `configure`
+    /// first.
+    fn on_the_desktop_configured(
+        route: &str,
+        configure: impl FnOnce(&mut ConfigurationDocument),
+        scenario: impl FnOnce(&DesktopTyping) -> Vec<(String, String, String)>,
+    ) {
         use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayoutList;
         use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, WM_CLOSE};
         let mut layouts = [HKL::default(); 16];
@@ -30153,6 +31274,7 @@ public class AklWindowlessReader : Form {
         let rule = format!("powershell.exe = {route}");
         document.backend_rules =
             BackendRules::from_lines([rule.as_str(), "* = capability-probe"]).expect("rules");
+        configure(&mut document);
         fs::write(
             directory.join("config.ini"),
             document.to_text().expect("configuration"),
@@ -30181,7 +31303,8 @@ public class AklWindowlessReader : Form {
         };
         drop(std::panic::take_hook());
         thread::sleep(Duration::from_secs(2));
-        let outcomes = scenario(&typing);
+        // A scenario that stops half way still shows the agent's record, and stops the agent.
+        let outcomes = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scenario(&typing)));
         eprintln!("{}", typing.field.describe());
         // All of it: a word that was not converted is explained by what is around its gate.
         let log = fs::read_to_string(directory.join("diagnostics.log")).unwrap_or_default();
@@ -30197,6 +31320,7 @@ public class AklWindowlessReader : Form {
             "kindel",
             "people",
             "köök",
+            TERMINAL_SAMPLE,
         ] {
             assert!(!log.contains(word), "the log holds a typed word");
         }
@@ -30211,6 +31335,7 @@ public class AklWindowlessReader : Form {
         let stopped = agent.join();
         drop(typing);
         let _ = fs::remove_dir_all(&profile);
+        let outcomes = outcomes.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         assert!(
             matches!(stopped, Ok(Ok(()))),
             "the agent did not stop cleanly"
@@ -30635,6 +31760,535 @@ public class AklWindowlessReader : Form {
     #[ignore = "types into a window on the desktop: run it alone in an interactive session on the test VM"]
     fn the_agent_on_the_desktop_keeps_the_layout_of_words_two_layouts_type_alike_by_replay() {
         desktop_words_two_layouts_type_alike("physical-replay");
+    }
+
+    /// A clipboard that cannot be copied, as a remote-control client's file copy left one on the
+    /// owner's computer: virtual files (`FileGroupDescriptorW`, `FileContents`) announced for
+    /// delayed rendering and never rendered. Their window lives on a thread of its own that
+    /// answers messages, so reading them fails at once instead of waiting.
+    struct UnreadableClipboard {
+        window: usize,
+        thread_id: u32,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl UnreadableClipboard {
+        fn put() -> Self {
+            use windows::Win32::System::DataExchange::{
+                RegisterClipboardFormatW, SetClipboardData,
+            };
+            use windows::Win32::System::Threading::GetCurrentThreadId;
+            use windows::Win32::UI::WindowsAndMessaging::GetMessageW;
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let thread = thread::spawn(move || {
+                let window = clipboard_test_window(w!("AutoKeyboardLayot unreadable clipboard"));
+                {
+                    let _open =
+                        ClipboardOpenGuard::open(window, CLIPBOARD_OPEN_RETRIES).expect("open");
+                    unsafe { EmptyClipboard() }.expect("empty");
+                    for name in [w!("FileGroupDescriptorW"), w!("FileContents")] {
+                        let format = unsafe { RegisterClipboardFormatW(name) };
+                        let _ = unsafe { SetClipboardData(format, None) };
+                    }
+                }
+                sender
+                    .send((window.0 as usize, unsafe { GetCurrentThreadId() }))
+                    .expect("window");
+                let mut message = MSG::default();
+                while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {
+                    unsafe {
+                        let _ = TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+                unsafe {
+                    let _ = DestroyWindow(window);
+                }
+            });
+            let (window, thread_id) = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the unreadable clipboard");
+            Self {
+                window,
+                thread_id,
+                thread: Some(thread),
+            }
+        }
+
+        /// Whether the clipboard still holds the virtual files.
+        fn still_there(&self) -> bool {
+            (unsafe { GetClipboardOwner() }).is_ok_and(|owner| owner.0 as usize == self.window)
+        }
+    }
+
+    impl Drop for UnreadableClipboard {
+        fn drop(&mut self) {
+            use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    /// UC1 on the desktop: Pause and an automatic conversion in a field the agent pastes into,
+    /// while the clipboard holds virtual files that cannot be read. Without
+    /// `replace_unsaved_clipboard` the words stay and so do the files; with it the words are
+    /// converted and the clipboard is empty after them.
+    fn desktop_paste_over_an_unreadable_clipboard(replace: bool) {
+        use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+        on_the_desktop_configured(
+            "protected-paste",
+            |document| document.settings.replace_unsaved_clipboard = replace,
+            |typing| {
+                let mut outcomes: Vec<(String, String, String)> = Vec::new();
+                let files = UnreadableClipboard::put();
+                assert!(files.still_there(), "the test could not set the clipboard");
+                // Pause.
+                typing.field.set_text("");
+                typing.to_english();
+                typing.type_keys(&KEYS_G_H_B_D_T_N);
+                let typed = typing.text("");
+                typing.type_keys(&[VK_PAUSE]);
+                let paused = typing.text(&typed);
+                let expected = if replace { "привет" } else { "ghbdtn" };
+                eprintln!(
+                    "pause: converted={} files_left={}",
+                    paused == "привет",
+                    files.still_there()
+                );
+                outcomes.push(("pause".to_owned(), paused, expected.to_owned()));
+                outcomes.push((
+                    "files after the pause".to_owned(),
+                    files.still_there().to_string(),
+                    (!replace).to_string(),
+                ));
+                let text_left =
+                    unsafe { IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)) }.is_ok();
+                outcomes.push((
+                    "text on the clipboard after the pause".to_owned(),
+                    text_left.to_string(),
+                    "false".to_owned(),
+                ));
+                // An automatic conversion over the same clipboard, put back for it.
+                drop(files);
+                let files = UnreadableClipboard::put();
+                typing.field.set_text("");
+                typing.to_english();
+                typing.type_keys(&KEYS_G_H_B_D_T_N);
+                typing.type_keys(&[VK_SPACE]);
+                let automatic = typing.text("ghbdtn ");
+                let expected = if replace { "привет " } else { "ghbdtn " };
+                eprintln!(
+                    "automatic: converted={} files_left={}",
+                    automatic == "привет ",
+                    files.still_there()
+                );
+                outcomes.push(("automatic".to_owned(), automatic, expected.to_owned()));
+                outcomes.push((
+                    "files after the automatic conversion".to_owned(),
+                    files.still_there().to_string(),
+                    (!replace).to_string(),
+                ));
+                drop(files);
+                outcomes
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "types into a window on the desktop: run it alone in an interactive session on the test VM"]
+    fn the_agent_on_the_desktop_leaves_a_word_over_an_unreadable_clipboard_by_default() {
+        desktop_paste_over_an_unreadable_clipboard(false);
+    }
+
+    #[test]
+    #[ignore = "types into a window on the desktop: run it alone in an interactive session on the test VM"]
+    fn the_agent_on_the_desktop_pastes_over_an_unreadable_clipboard_when_allowed() {
+        desktop_paste_over_an_unreadable_clipboard(true);
+    }
+
+    /// UC1 on the desktop: a remote-control client's window (here a form in a copy of PowerShell
+    /// named rustadmin.exe) sends the keyboard to another computer. A word and a Space typed
+    /// there are not converted, no gate is armed, and automatic conversion stays on: the next word
+    /// in the field the other desktop tests paste into is converted.
+    #[test]
+    #[ignore = "types into a window on the desktop: run it alone in an interactive session on the test VM"]
+    fn the_agent_on_the_desktop_converts_nothing_in_a_remote_control_client_and_stays_on() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC, MapVirtualKeyW};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, WM_CLOSE, WM_GETTEXT, WM_INPUTLANGCHANGEREQUEST,
+        };
+        let profile =
+            std::env::temp_dir().join(format!("akl-remote-acceptance-{}", std::process::id()));
+        let directory = profile.join("AutoKeyboardLayot");
+        fs::create_dir_all(&directory).expect("profile");
+        let remote_host = profile.join("rustadmin.exe");
+        let system_root = std::env::var_os("SystemRoot").expect("SystemRoot");
+        let powershell =
+            PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        fs::copy(&powershell, &remote_host).expect("copy PowerShell");
+        let script = profile.join("akl-remote-form.ps1");
+        fs::write(&script, PRIVACY_FORM_SCRIPT).expect("form script");
+        let mut document = ConfigurationDocument::default();
+        document.settings.diagnostics_enabled = true;
+        document.settings.suppress_after_manual_layout_change = false;
+        document.backend_rules = BackendRules::from_lines([
+            "powershell.exe = protected-paste",
+            "rustadmin.exe = protected-paste",
+            "* = capability-probe",
+        ])
+        .expect("rules");
+        fs::write(
+            directory.join("config.ini"),
+            document.to_text().expect("configuration"),
+        )
+        .expect("configuration");
+        unsafe {
+            std::env::set_var("LOCALAPPDATA", &profile);
+        }
+        LOG_POSITIVE_PRIVACY.store(true, Ordering::Release);
+        let escape = [
+            keyboard_input(VK_ESCAPE, 0, Default::default()),
+            keyboard_input(VK_ESCAPE, 0, KEYEVENTF_KEYUP),
+        ];
+        assert!(send_input_batch(&escape));
+        let field_title = w!("AutoKeyboardLayot busy field");
+        let typing = DesktopTyping {
+            field: DesktopField::start(),
+        };
+        let remote = PrivacyForm::start(
+            &remote_host,
+            &script,
+            "AutoKeyboardLayot remote-control form",
+            320,
+        );
+        let agent = thread::spawn(run);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let agent_window = loop {
+            if let Ok(window) = unsafe { FindWindowW(WINDOW_CLASS, None) } {
+                break window;
+            }
+            assert!(Instant::now() < deadline, "the agent did not start");
+            thread::sleep(Duration::from_millis(50));
+        };
+        drop(std::panic::take_hook());
+        thread::sleep(Duration::from_secs(2));
+        let tap = |keys: &[VIRTUAL_KEY]| {
+            for &key in keys {
+                let scan = unsafe { MapVirtualKeyW(u32::from(key.0), MAPVK_VK_TO_VSC) } as u16;
+                for flags in [Default::default(), KEYEVENTF_KEYUP] {
+                    let input =
+                        keyboard_input_with_marker(key, scan, flags, ACCEPTANCE_TYPING_MARKER);
+                    assert!(send_input_batch(&[input]));
+                    thread::sleep(Duration::from_millis(40));
+                }
+            }
+        };
+        let to_english = |context: ForegroundContext| {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(context.hwnd as *mut c_void)),
+                    WM_INPUTLANGCHANGEREQUEST,
+                    WPARAM(0),
+                    LPARAM(0x0409_0409),
+                );
+            }
+            thread::sleep(Duration::from_millis(1500));
+        };
+        let text_of = |context: ForegroundContext| {
+            let mut buffer = [0u16; 256];
+            let copied = DesktopField::send(
+                context.focus,
+                WM_GETTEXT,
+                buffer.len(),
+                buffer.as_mut_ptr() as isize,
+            );
+            String::from_utf16_lossy(&buffer[..copied.min(buffer.len())])
+        };
+        let mut outcomes = Vec::new();
+        for round in 0..3 {
+            let context = remote.activate();
+            to_english(context);
+            tap(&KEYS_G_H_B_D_T_N);
+            tap(&[VK_SPACE]);
+            thread::sleep(Duration::from_millis(1500));
+            let text = text_of(context);
+            eprintln!(
+                "remote {round}: left={}",
+                text.ends_with("ghbdtn ") && !text.contains("привет")
+            );
+            outcomes.push((format!("remote {round}"), text.ends_with("ghbdtn "), true));
+            typing.field.come_forward(field_title);
+            typing.field.set_text("");
+            typing.to_english();
+            typing.type_keys(&KEYS_G_H_B_D_T_N);
+            typing.type_keys(&[VK_SPACE]);
+            let converted = typing.text("ghbdtn ") == "привет ";
+            eprintln!("ordinary {round}: converted={converted}");
+            outcomes.push((format!("ordinary {round}"), converted, true));
+        }
+        let deadline = Instant::now() + Duration::from_millis(RETAINED_INPUT_LIFETIME_MS + 10_000);
+        while !agent.is_finished() && Instant::now() < deadline {
+            unsafe {
+                let _ = PostMessageW(Some(agent_window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            thread::sleep(Duration::from_secs(5));
+        }
+        let stopped = agent.join();
+        let log = fs::read_to_string(directory.join("diagnostics.log")).unwrap_or_default();
+        for line in log.lines() {
+            eprintln!("  {line}");
+        }
+        drop(typing);
+        drop(remote);
+        let _ = fs::remove_dir_all(&profile);
+        assert!(
+            matches!(stopped, Ok(Ok(()))),
+            "the agent did not stop cleanly"
+        );
+        for word in ["ghbdtn", "привет"] {
+            assert!(!log.contains(word), "the log holds a typed word");
+        }
+        assert!(
+            !log.contains("process=rustadmin.exe"),
+            "typing in the remote-control client was tracked"
+        );
+        assert!(
+            !log.contains("paused=true"),
+            "automatic conversion was paused"
+        );
+        for (case, got, expected) in outcomes {
+            assert_eq!(got, expected, "{case}");
+        }
+    }
+
+    /// What the test's Windows Terminal prints and copies: the agent's log must not hold it.
+    const TERMINAL_SAMPLE: &str = "clipsample-terminal-line";
+
+    /// A Windows Terminal window of the test's own, closed however the test ends: a Terminal
+    /// window left on the desktop takes later tests' clicks.
+    struct TerminalWindow {
+        window: HWND,
+        process: u32,
+    }
+
+    impl TerminalWindow {
+        const CLASS: PCWSTR = w!("CASCADIA_HOSTING_WINDOW_CLASS");
+
+        /// Opens a new Terminal window that prints `TERMINAL_SAMPLE`.
+        fn open() -> Self {
+            use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+            assert!(
+                unsafe { FindWindowW(Self::CLASS, None) }.is_err(),
+                "a Windows Terminal window is already open"
+            );
+            std::process::Command::new("wt.exe")
+                .args(["-w", "new", "new-tab", "cmd.exe", "/k", "echo"])
+                .arg(TERMINAL_SAMPLE)
+                .spawn()
+                .expect("start Windows Terminal")
+                .wait()
+                .expect("start Windows Terminal");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let window = loop {
+                if let Ok(window) = unsafe { FindWindowW(Self::CLASS, None) } {
+                    break window;
+                }
+                assert!(Instant::now() < deadline, "Windows Terminal did not open");
+                thread::sleep(Duration::from_millis(100));
+            };
+            let mut process = 0;
+            unsafe {
+                GetWindowThreadProcessId(window, Some(&mut process));
+            }
+            // The shell prints the line.
+            thread::sleep(Duration::from_secs(3));
+            Self { window, process }
+        }
+
+        /// Selects the whole buffer and copies it, as the user would: Ctrl+Shift+A, Ctrl+Shift+C.
+        /// Panics unless the Terminal owns the clipboard then.
+        fn copy_all(&self) {
+            bring_to_front(|| Some(self.window), self.process);
+            thread::sleep(Duration::from_millis(500));
+            let before = unsafe { GetClipboardSequenceNumber() };
+            for letter in [VIRTUAL_KEY(0x41), VIRTUAL_KEY(0x43)] {
+                let keys = [VK_CONTROL, VK_SHIFT, letter];
+                let mut chord: Vec<INPUT> = keys
+                    .iter()
+                    .map(|&key| keyboard_input(key, 0, Default::default()))
+                    .collect();
+                chord.extend(
+                    keys.iter()
+                        .rev()
+                        .map(|&key| keyboard_input(key, 0, KEYEVENTF_KEYUP)),
+                );
+                assert!(send_input_batch(&chord));
+                thread::sleep(Duration::from_millis(500));
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while unsafe { GetClipboardSequenceNumber() } == before && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+            let escape = [
+                keyboard_input(VK_ESCAPE, 0, Default::default()),
+                keyboard_input(VK_ESCAPE, 0, KEYEVENTF_KEYUP),
+            ];
+            assert!(send_input_batch(&escape));
+            let mut owner = 0;
+            if let Ok(window) = unsafe { GetClipboardOwner() } {
+                unsafe {
+                    GetWindowThreadProcessId(window, Some(&mut owner));
+                }
+            }
+            let name = process_image_name(owner).unwrap_or_default();
+            let name = name.rsplit('\\').next().unwrap_or_default().to_owned();
+            eprintln!(
+                "terminal: copied={} owner={name}",
+                unsafe { GetClipboardSequenceNumber() } != before
+            );
+            assert!(
+                owner == self.process,
+                "the Terminal does not own the clipboard, this run tested nothing: {name}"
+            );
+        }
+    }
+
+    impl Drop for TerminalWindow {
+        fn drop(&mut self) {
+            use windows::Win32::UI::WindowsAndMessaging::{IsWindow, WM_CLOSE};
+            unsafe {
+                let _ = PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while unsafe { IsWindow(Some(self.window)) }.as_bool() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(100));
+            }
+            if unsafe { IsWindow(Some(self.window)) }.as_bool() {
+                eprintln!("terminal: the window is still open");
+            }
+        }
+    }
+
+    /// Whether this process's session is locked, as the session manager tells it. The input
+    /// desktop is no measure: a lock can leave the lock screen (LockApp) on the default desktop.
+    fn session_is_locked() -> bool {
+        use windows::Win32::System::RemoteDesktop::{
+            WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory,
+            WTSINFOEXW, WTSQuerySessionInformationW, WTSSessionInfoEx,
+        };
+        let mut buffer = PWSTR::null();
+        let mut bytes = 0u32;
+        let queried = unsafe {
+            WTSQuerySessionInformationW(
+                Some(WTS_CURRENT_SERVER_HANDLE),
+                WTS_CURRENT_SESSION,
+                WTSSessionInfoEx,
+                &mut buffer,
+                &mut bytes,
+            )
+        };
+        assert!(
+            queried.is_ok() && !buffer.is_null(),
+            "the session's state: {queried:?}"
+        );
+        let info = unsafe { &*(buffer.0 as *const WTSINFOEXW) };
+        let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags };
+        let locked = info.Level == 1 && flags as u32 == WTS_SESSIONSTATE_LOCK;
+        unsafe {
+            WTSFreeMemory(buffer.0.cast());
+        }
+        locked
+    }
+
+    /// Locks the session and waits until it is unlocked from outside. While the session is
+    /// locked, the file `clip1-locked.txt` in the working directory names the cycle: the driver
+    /// outside the VM unlocks the session when it sees the file.
+    fn lock_until_unlocked(cycle: usize) {
+        let marker = Path::new("clip1-locked.txt");
+        let _ = fs::remove_file(marker);
+        let asked = Instant::now();
+        std::process::Command::new("rundll32.exe")
+            .arg("user32.dll,LockWorkStation")
+            .status()
+            .expect("lock the session");
+        while !session_is_locked() {
+            assert!(
+                asked.elapsed() < Duration::from_secs(30),
+                "the session did not lock"
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        let locked = Instant::now();
+        fs::write(marker, cycle.to_string()).expect("lock marker");
+        let deadline = Instant::now() + Duration::from_secs(200);
+        while session_is_locked() || !input_desktop_is_default() {
+            assert!(Instant::now() < deadline, "the session was not unlocked");
+            thread::sleep(Duration::from_millis(200));
+        }
+        let _ = fs::remove_file(marker);
+        eprintln!(
+            "lock: cycle={cycle} took_ms={} locked_s={}",
+            locked.duration_since(asked).as_millis(),
+            locked.elapsed().as_secs()
+        );
+        // For some seconds after an unlock the loaded VM answers UI Automation late, and a Pause
+        // can fail at the field's checks (TextCommit, or the word not seen for an uninspectable
+        // field): not what this test looks for. On the owner's computer the clipboard failed two
+        // minutes after the unlock, and on every paste until the agent restarted.
+        thread::sleep(Duration::from_secs(10));
+    }
+
+    /// CLIP1. After the session was locked and unlocked, with Windows Terminal owning the
+    /// clipboard, Pause still converts a word in a field the agent pastes into. On the owner's
+    /// computer the clipboard helper then timed out on every paste until the agent restarted.
+    /// After one conversion, each cycle copies in the Terminal, locks the session, waits for the
+    /// driver to unlock it, converts twice, copies in the Terminal again and converts once more. `clip1-cycles.txt` in the working directory sets the number
+    /// of cycles, three without it.
+    #[test]
+    #[ignore = "locks the session: run it alone in an interactive session on the test VM, with a \
+                driver that unlocks it"]
+    fn the_agent_on_the_desktop_converts_by_pause_after_an_unlock_with_terminal_on_the_clipboard() {
+        let cycles = fs::read_to_string("clip1-cycles.txt")
+            .ok()
+            .and_then(|text| text.trim().parse::<usize>().ok())
+            .unwrap_or(3);
+        on_the_desktop_with_conversion_on_enter("protected-paste", |typing| {
+            let title = w!("AutoKeyboardLayot busy field");
+            let terminal = TerminalWindow::open();
+            let mut outcomes: Vec<(String, String, String)> = Vec::new();
+            let mut pause = |case: String| {
+                typing.field.come_forward(title);
+                typing.field.set_text("");
+                typing.to_english();
+                typing.type_keys(&KEYS_G_H_B_D_T_N);
+                let typed = typing.text("");
+                typing.type_keys(&[VK_PAUSE]);
+                let text = typing.text(&typed);
+                eprintln!("{case}: converted={}", text == "привет");
+                outcomes.push((case, text, "привет".to_owned()));
+            };
+            pause("before the locks".to_owned());
+            for cycle in 0..cycles {
+                terminal.copy_all();
+                lock_until_unlocked(cycle);
+                // The first paste after the unlock finds the Terminal's copy, the next one the
+                // agent's restored copy of it, the last one a new copy in the Terminal.
+                pause(format!(
+                    "cycle {cycle} after the unlock, the Terminal's copy"
+                ));
+                pause(format!("cycle {cycle} after the unlock, the agent's copy"));
+                terminal.copy_all();
+                pause(format!(
+                    "cycle {cycle} after the unlock, a new Terminal copy"
+                ));
+            }
+            drop(terminal);
+            outcomes
+        });
     }
 
     // Tray acceptance on the desktop of the test VM: the real notification area and Explorer.
@@ -31353,12 +33007,19 @@ public class AklPrivacyForm : Form {
         }
 
         /// Asks the form to come to the front with its user name box focused, and waits until it
-        /// is there.
+        /// is there. A form that cannot take the foreground itself (a notification of an earlier
+        /// test holds it, and Windows refuses SetForegroundWindow) is clicked, as the user would,
+        /// and asked again.
         fn activate(&self) -> ForegroundContext {
             use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
             let deadline = Instant::now() + Duration::from_secs(60);
+            let mut asked = 0;
             loop {
                 if let Ok(window) = unsafe { FindWindowW(None, PCWSTR(self.title.as_ptr())) } {
+                    if asked > 0 {
+                        bring_to_front(|| Some(window), self.child.id());
+                    }
+                    asked += 1;
                     DesktopField::send(window.0 as usize, Self::ACTIVATE, 0, 0);
                     let settled = Instant::now() + Duration::from_secs(2);
                     while Instant::now() < settled {

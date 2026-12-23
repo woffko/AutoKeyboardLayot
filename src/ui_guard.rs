@@ -31,6 +31,17 @@ const KEYBOARD_CAPTURING_PROGRAMS: [&str; 6] = [
     "msrdc.exe",
 ];
 
+/// Remote-control clients that take the keyboard with a low-level hook of their own and send it
+/// to another computer: what is typed in their windows is not text on this one. rustadmin is a
+/// RustDesk build; Radmin.exe is the Radmin Viewer.
+const REMOTE_INPUT_PROGRAMS: [&str; 5] = [
+    "rustadmin.exe",
+    "rustdesk.exe",
+    "anydesk.exe",
+    "teamviewer.exe",
+    "radmin.exe",
+];
+
 /// What is known about the foreground window's privilege compared with the agent's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForegroundPrivilege {
@@ -109,12 +120,23 @@ impl PointerMotion {
     }
 }
 
-/// Whether the program at `image_path` (a full path or a file name) takes the keyboard itself.
+/// Whether the program at `image_path` (a full path or a file name) is a remote-control client
+/// that sends the keyboard to another computer (`REMOTE_INPUT_PROGRAMS`).
+pub fn sends_keyboard_elsewhere(image_path: &str) -> bool {
+    let name = image_path.rsplit(['/', '\\']).next().unwrap_or(image_path);
+    REMOTE_INPUT_PROGRAMS
+        .iter()
+        .any(|program| name.eq_ignore_ascii_case(program))
+}
+
+/// Whether the program at `image_path` (a full path or a file name) takes the keyboard itself:
+/// a virtual machine console, a Remote Desktop client or a remote-control client.
 pub fn captures_keyboard(image_path: &str) -> bool {
     let name = image_path.rsplit(['/', '\\']).next().unwrap_or(image_path);
     KEYBOARD_CAPTURING_PROGRAMS
         .iter()
         .any(|program| name.eq_ignore_ascii_case(program))
+        || sends_keyboard_elsewhere(name)
 }
 
 impl ForegroundPrivilege {
@@ -481,6 +503,32 @@ mod tests {
             "",
         ] {
             assert!(!captures_keyboard(path), "{path}");
+        }
+    }
+
+    /// UC1: remote-control clients send the keyboard to another computer; they also take it
+    /// with a hook of their own. Virtual machine consoles and Remote Desktop only take it.
+    #[test]
+    fn remote_control_clients_send_the_keyboard_elsewhere_and_take_it() {
+        for path in [
+            r"C:\Program Files\RustAdmin\rustadmin.exe",
+            r"C:\Program Files\RustDesk\RustDesk.exe",
+            r"C:\Program Files (x86)\AnyDesk\AnyDesk.exe",
+            r"C:\Program Files\TeamViewer\TeamViewer.exe",
+            r"C:\Program Files (x86)\Radmin Viewer 3\Radmin.exe",
+        ] {
+            assert!(sends_keyboard_elsewhere(path), "{path}");
+            assert!(captures_keyboard(path), "{path}");
+        }
+        for path in [
+            r"C:\Windows\System32\mstsc.exe",
+            r"C:\Program Files (x86)\VMware\VMware Workstation\vmware.exe",
+            r"C:\Program Files\RustAdmin\rustadmin-service.exe",
+            r"C:\Program Files\Radmin Viewer 3\RadminSrv.exe",
+            r"C:\Program Files\Viber\Viber.exe",
+            "",
+        ] {
+            assert!(!sends_keyboard_elsewhere(path), "{path}");
         }
     }
 

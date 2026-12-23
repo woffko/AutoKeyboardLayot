@@ -378,6 +378,15 @@ completed is put back at once, and only then. The restored item carries the
 history, cloud and monitoring opt-outs it lacked, so it does not come back as a
 new copy in clipboard history. Password, excluded,
 elevated, non-materializable clipboard, and ambiguous UIA contexts fail closed.
+A clipboard that cannot be copied whole leaves the word alone, for example virtual
+files (`FileGroupDescriptorW`) that their program no longer provides, as a
+remote-control client's file copy can leave them. With `replace_unsaved_clipboard`
+(off by default, "Paste the converted word even when the clipboard cannot be saved"
+in the settings) the paste goes ahead once the copy failed at every attempt, and the
+clipboard is emptied afterwards: what it held is lost. The tray says once that the
+clipboard was not restored, and the log records `saved=false` on the
+`phase=clipboard_prepare result=ready` line. A clipboard that another program holds
+open, or that changes meanwhile, is never replaced this way.
 A clipboard that cannot be taken in time (it belongs to a window that does not
 answer) leaves the word alone: an automatic conversion waits 0.2 seconds for it,
 Pause 0.5 seconds, and neither counts it as a failed edit; a broker that took too
@@ -389,7 +398,16 @@ fails, the broker tries the copy and the installation again, at most three times
 15 ms apart, within the same wait. A clipboard that was not taken is logged with the
 reason, the attempts and the program holding the clipboard open then
 (`phase=clipboard_prepare result=NotInstalled reason=Open attempts=3 holder=…`); an
-excluded program is never named (`holder=excluded`).
+excluded program is never named (`holder=excluded`). A broker that refused, also after the
+wait was over, logs its own reason when it ends
+(`phase=broker_end result=Untouched reason=Snapshot attempts=3 holder=none`). That
+line and the line of a clipboard that was taken (`result=ready`) also say how long the copy of the user's clipboard took, step by step:
+`snapshot_ms` and `install_ms` for the last attempt, `attempts_ms` for all of them,
+`get_ms`, `enum_ms` and `read_ms` for getting the clipboard's data object, listing its
+formats and reading them, the number of formats, and the slowest one by its number or
+registered name (`slowest_format=cf13`). A copy that failed names the step it stopped
+at and the system's error (`stopped=Read error=0x…`). The clipboard's content is never
+logged.
 
 The replacement's text is rendered only when a program asks for it, so the broker
 knows which process read it. The user's clipboard is put back once the field
@@ -647,7 +665,12 @@ collapse is read back: when the field does not show the selection gone within
 200 ms (a busy or hung field), the keys typed after the Space are kept for
 recovery instead of being replayed over the word, automatic conversion pauses
 (`selection-left`), and the log records `phase=cleanup result=Unverified` and
-`cleanup=` in the selection report. A paste abandoned after the user acted (new
+`cleanup=` in the selection report. A Pause conversion whose Ctrl+V was never
+sent (its clipboard could not be taken, say) changed no text, and the user sees
+the word: automatic conversion stays on, and the log records
+`result=failed reason=selection-left manual=true edit=none automatic=kept`. Once
+its Ctrl+V was sent, a Pause conversion pauses automatic conversion like an
+automatic one, as the replacement may still land. A paste abandoned after the user acted (new
 input, a click, another field) leaves what is selected alone, as it may be the
 user's own selection now, and keeps the held keys the same way. Keys kept like
 this never come back automatically; only an explicit recovery brings them back.
@@ -668,7 +691,12 @@ no failed edit either. Failures after the paste name their own reason in the
 tray: `text-commit` (the replacement did not show), `layout-switch` (the layout
 did not switch after it) or `clipboard-edit` (the paste chord was not sent
 whole). A physical replay whose keys were all sent but whose guard was lost
-while waiting for the field logs `result=applied-uncertain`.
+while waiting for the field logs `result=applied-uncertain`. A physical replay
+switches the layout first and waits up to 250 ms for it. When a busy program does not
+switch in time, nothing was erased or typed: the word stays as typed, automatic
+conversion stays on, and the log records `result=failed reason=layout-switch
+manual=false edit=none automatic=kept in_a_row=N`. Three such automatic conversions
+in a row, with no applied conversion between them, pause it (`layout-switch`).
 
 The privacy check asks Windows UI Automation about the focused field from a
 dedicated provider thread. If that provider stops answering (a call that never
@@ -753,10 +781,14 @@ known or a higher integrity level (its input may legitimately never reach the
 hooks), or when nothing is in the foreground; it acts at most once per 15 seconds
 and four times an hour, after which a tray notice says the hooks are unstable. It
 also leaves the hooks alone while a full-screen program (most games), a VMware,
-VirtualBox or Hyper-V console or a Remote Desktop window is in the foreground:
+VirtualBox or Hyper-V console, a Remote Desktop window or a remote-control client
+(rustadmin, RustDesk, AnyDesk, TeamViewer, Radmin Viewer) is in the foreground:
 these take the keyboard with a hook of their own, so silence proves nothing there,
 and reinstalling only fought them. The hooks are judged again once another window
-is in the foreground.
+is in the foreground. A remote-control client also sends the keyboard to another
+computer, so what is typed in its window is not text on this one: nothing is
+tracked or converted there (the tray's privacy reason is `remote-input`), and its
+hook taking a Space can no longer break a gate and pause automatic conversion.
 A failed installation is retried with backoff (1 s up to 30 s) and reported after
 the third failure. Tray updates are limited to two per second and wait while the
 correction gate holds keys, because the shell call can block on an unresponsive

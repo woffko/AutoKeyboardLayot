@@ -12,6 +12,9 @@ pub enum PrivacyBlockReason {
     /// integrity and input-context checks are independent requirements.
     FieldInspectionUnavailable,
     InspectionUnavailable,
+    /// A remote-control client in the foreground sends the keyboard to another computer: what is
+    /// typed there is not text on this one, and its own hook takes the keys.
+    RemoteInput,
 }
 
 /// Manual conversion (Pause/Break) is allowed in a field that passed its check and, by the
@@ -158,6 +161,7 @@ mod tests {
                 PrivacyBlockReason::ExcludedProcess,
                 PrivacyBlockReason::ElevatedProcess,
                 PrivacyBlockReason::InspectionUnavailable,
+                PrivacyBlockReason::RemoteInput,
             ] {
                 assert!(!manual_conversion_allowed(Some(reason), verified_process));
             }
