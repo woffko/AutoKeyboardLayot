@@ -1,6 +1,6 @@
 # Policy for `cargo audit --deny warnings` (CI step "Dependency advisories").
 #
-# Exactly eight notices are ignored. All eight are "unmaintained" advisories for
+# Exactly nine notices are ignored. All nine are "unmaintained" advisories for
 # transitive dependencies of the Slint UI toolkit: none is a vulnerability and
 # none has a patched version to move to. Any other advisory, or a new crate with
 # a notice, fails the check until it has been reviewed.
@@ -30,6 +30,10 @@
 #                                         time; nothing we ship contains it, and
 #                                         no maintained release replaces it in
 #                                         slint-build 1.17. Added 2026-11-07.
+#   RUSTSEC-2026-0543  chrono 0.4.45      A direct dependency of i-slint-core, so
+#                                         part of the agent. Every version is
+#                                         affected, and Slint up to 1.19.1 still
+#                                         requires it. Added 2026-12-23.
 [advisories]
 ignore = [
     "RUSTSEC-2025-0141",
@@ -40,4 +44,5 @@ ignore = [
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
     "RUSTSEC-2026-0441",
+    "RUSTSEC-2026-0543",
 ]
